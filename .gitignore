@@ -1,0 +1,34 @@
+# Build outputs & PS4 packages (NEVER commit compiled game code or PKGs)
+out/
+build/
+stage/
+*.pkg
+*.gp4
+*.oelf
+*.elf
+*.bin
+*.o
+*.a
+*.d
+
+# Switch dump, extracted assets, keys & generated game code (copyrighted)
+dump/
+game/
+extracted/
+romfs/
+exefs/
+*.nsp
+*.xci
+*.nca
+*.nso
+*.keys
+prod.keys
+title.keys
+
+# Runtime bundle cache & Python
+.runtime/
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store
+Thumbs.db

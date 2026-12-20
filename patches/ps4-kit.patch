@@ -1,0 +1,113 @@
+diff --git a/ps4-kit.cmake b/ps4-kit.cmake
+index fac6b6e..5078d23 100644
+--- a/ps4-kit.cmake
++++ b/ps4-kit.cmake
+@@ -85,6 +85,9 @@ foreach (rule ".data" ".tdata" ".tbss")
+     endif ()
+     string(REPLACE "*(${rule})" "*(${rule} ${rule}.*)" PS4_LINK_SCRIPT_TEXT "${PS4_LINK_SCRIPT_TEXT}")
+ endforeach ()
++# v21j: PacBrew create-fself clamps PT_TLS p_align 0x40 -> 0x20, shifting all TLS offsets
++# when p_memsz % 0x40 != 0. Pad .tls to 64 B so lld and OrbisOS rtld agree.
++string(REPLACE "*(.tbss .tbss.*);" "*(.tbss .tbss.*);\n\t\t. = ALIGN(0x40);" PS4_LINK_SCRIPT_TEXT "${PS4_LINK_SCRIPT_TEXT}")
+ file(WRITE ${PS4_LINK_SCRIPT} "${PS4_LINK_SCRIPT_TEXT}")
+ string(REPLACE "${PS4_LINK_SCRIPT_IN}" "${PS4_LINK_SCRIPT}" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
+ if (NOT CMAKE_EXE_LINKER_FLAGS MATCHES "ps4-link.x")
+diff --git a/runtime/ps4_profile.cpp b/runtime/ps4_profile.cpp
+index 1423cc2..f92a1d0 100644
+--- a/runtime/ps4_profile.cpp
++++ b/runtime/ps4_profile.cpp
+@@ -82,7 +82,8 @@ Slot g_slots[kSlots];
+ std::atomic<bool> g_enabled{false}, g_running{false}, g_busy{false};  // busy: from the start until it is written
+ std::atomic<int> g_profiles{0};
+ pthread_key_t g_end_key;  // its destructor: the thread's end (also by pthread_exit)
+-__thread int t_slot __attribute__((tls_model("initial-exec"))) = -1;
++__thread int t_slot __attribute__((tls_model("initial-exec"))) = 0;  // slot index + 1 (0 = unregistered, .tbss)
++__thread int t_tls_probe __attribute__((tls_model("initial-exec"))) = -1;
+ 
+ // The threads to sample (ps4_profile_set_threads), by name prefix; none: all of them.
+ constexpr int kMaxPrefixes = 16;
+@@ -90,7 +91,7 @@ char g_prefixes[kMaxPrefixes][32];
+ std::atomic<int> g_prefix_count{0};
+ 
+ void onProfile(int, siginfo_t*, void* context) {
+-    const int i = t_slot;
++    const int i = t_slot - 1;
+     if (i < 0 || !g_running.load(std::memory_order_relaxed))
+         return;
+     Slot& s = g_slots[i];
+@@ -392,14 +393,16 @@ void* profileThread(void*) {
+         s.state.compare_exchange_strong(ended, kFree);
+         s.count.store(0);
+     }
+-    ps4_boot_tracef("profile %d (%s): %.1f s sampled, %s", number, run.reason, took, f ? path : "could not be written");
++    int dbg_alive = 0, dbg_chk = 0;
++    for (const Slot& sl : g_slots) { if (sl.state.load() != kFree) dbg_alive++; if (sl.checked) dbg_chk++; }
++    ps4_boot_tracef("profile %d (%s): %.1f s sampled, alive=%d checked=%d tls_probe=%d, %s", number, run.reason, took, dbg_alive, dbg_chk, t_tls_probe, f ? path : "could not be written");
+     g_busy.store(false);
+     return nullptr;
+ }
+ 
+ void threadEnded(void* value) {
+     const int i = static_cast<int>(reinterpret_cast<intptr_t>(value)) - 1;
+-    t_slot = -1;
++    t_slot = 0;
+     if (i < 0 || i >= kSlots)
+         return;
+     Slot& s = g_slots[i];
+@@ -416,7 +419,7 @@ extern "C" void ps4_profile_thread_begin() {
+         pthread_key_create(&g_end_key, threadEnded);
+         installHandler();
+     });
+-    if (t_slot >= 0)
++    if (t_slot > 0)
+         return;
+     for (int i = 0; i < kSlots; i++) {
+         uint32_t expected = kFree;
+@@ -428,7 +431,7 @@ extern "C" void ps4_profile_thread_begin() {
+             g_slots[i].stack_top = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+             g_slots[i].tid = pthread_getthreadid_np();
+             g_slots[i].thread.store(pthread_self());
+-            t_slot = i;
++            t_slot = i + 1;
+             pthread_setspecific(g_end_key, reinterpret_cast<void*>(static_cast<intptr_t>(i) + 1));
+             return;
+         }
+@@ -437,7 +440,7 @@ extern "C" void ps4_profile_thread_begin() {
+ 
+ namespace {
+ // The main thread, which no pthread_create wrap sees (SSBU called this from its main()).
+-__attribute__((constructor(102))) void registerMainThread() { ps4_profile_thread_begin(); }
++__attribute__((constructor(102))) void registerMainThread() { ps4_profile_thread_begin(); ps4_boot_tracef("profile: main reg tls_probe=%d t_slot=%d", t_tls_probe, t_slot); }
+ }  // namespace
+ 
+ extern "C" void ps4_profile_set_enabled(int on) { g_enabled.store(on != 0); }
+diff --git a/runtime/ps4_string.c b/runtime/ps4_string.c
+index 64d714e..647b48f 100644
+--- a/runtime/ps4_string.c
++++ b/runtime/ps4_string.c
+@@ -160,14 +160,22 @@ PS4_STRING void* memset(void* dst, int c, size_t n)
+   unsigned char* p = (unsigned char*)dst;
+   if (n < 16)
+   {
+-    for (size_t i = 0; i < n; i++)
+-      p[i] = (unsigned char)c;
++    const uint64_t fill = (uint64_t)(unsigned char)c * 0x0101010101010101ull;
++    if (n >= 8) {
++      *(u64_unaligned*)p = fill; *(u64_unaligned*)(p + n - 8) = fill;
++    } else if (n >= 4) {
++      *(u32_unaligned*)p = (uint32_t)fill; *(u32_unaligned*)(p + n - 4) = (uint32_t)fill;
++    } else if (n >= 2) {
++      *(u16_unaligned*)p = (uint16_t)fill; *(u16_unaligned*)(p + n - 2) = (uint16_t)fill;
++    } else if (n) {
++      *p = (unsigned char)fill;
++    }
+     return dst;
+   }
+   const __m128i v = _mm_set1_epi8((char)c);
+   store16(p, v);
+-  store16(p + n - 16, v);
+   for (size_t i = 16 - ((uintptr_t)p & 15); i + 16 <= n; i += 16)
+     _mm_store_si128((__m128i*)(p + i), v);
++  store16(p + n - 16, v);
+   return dst;
+ }
