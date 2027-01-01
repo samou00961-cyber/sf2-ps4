@@ -1,5 +1,21 @@
+diff --git a/runtime/cpu.h b/runtime/cpu.h
+index 6fe65ca..3f3c4a2 100644
+--- a/runtime/cpu.h
++++ b/runtime/cpu.h
+@@ -73,7 +73,11 @@ typedef uint8_t __attribute__((may_alias)) u8a;
+ // Function-entry profiler (runtime/fnprof.c, SF2RECOMP_FNPROF): one predictable branch per call when off.
+ extern volatile int g_fnprof;
+ void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0);
++#if defined(__ORBIS__) && !defined(SF2_ENABLE_FNPROF)
++#define FN_ENTER(a) ((void)0)
++#else
+ #define FN_ENTER(a) do { if (__builtin_expect(g_fnprof, 0)) fnprof_hit(a, c->x[SF2C_CPU_N_30_624B], c->x[0]); } while (0)
++#endif
+ 
+ #define LD8(a)  (*(const u8a *)(uintptr_t)(a))
+ #define LD16(a) (*(const u16u *)(uintptr_t)(a))
 diff --git a/runtime/dispatch.c b/runtime/dispatch.c
-index e4596fc..a2a35ad 100644
+index e4596fc..4607960 100644
 --- a/runtime/dispatch.c
 +++ b/runtime/dispatch.c
 @@ -32,7 +32,7 @@ typedef struct { const char *name; HostFn fn; } HleImpl;
@@ -11,14 +27,25 @@ index e4596fc..a2a35ad 100644
  extern const HleImpl __start_hle_impls[], __stop_hle_impls[];  // (ELF: defined by the linker)
  #else
  // PE/COFF: the linker sorts .hle$a < .hle$m (entries, hle.h) < .hle$z by the text after '$'.
-@@ -131,7 +131,26 @@ GuestFn dispatch_lookup(uint64_t addr) {
+@@ -129,9 +129,37 @@ GuestFn dispatch_lookup(uint64_t addr) {
+     return NULL;
+ }
  
- // Small direct-mapped cache in front of the binary search
+-// Small direct-mapped cache in front of the binary search
++// Direct-mapped indirect-call cache in front of binary search
++#ifdef __ORBIS__
++#define DCACHE 8192u
++#else
  #define DCACHE SF2C_DISPATCH_DCACHE
 -static __thread struct { uint64_t addr; GuestFn fn; } dcache[DCACHE];
++#endif
 +typedef struct { uint64_t addr; GuestFn fn; } DcacheEntry;
++static inline unsigned dcache_hash(uint64_t pc) {
++    /* AArch64 function entries are 16-byte aligned; fold upper bits to use 100% of slots. */
++    return (unsigned)((pc >> 4) ^ (pc >> 17)) & (DCACHE - 1);
++}
 +#ifdef __ORBIS__
-+/* OrbisOS has a small fixed System TLS pool: keep the 64 KiB cache on the heap (8 B in PT_TLS). */
++/* Keep 128 KiB cache on heap (8 B in .tbss, zero PT_TLS relocations). */
 +static __thread DcacheEntry *dcache;
 +static pthread_key_t g_dcache_key;
 +static pthread_once_t g_dcache_once = PTHREAD_ONCE_INIT;
@@ -29,6 +56,7 @@ index e4596fc..a2a35ad 100644
 +        pthread_once(&g_dcache_once, dcache_key_init);
 +        dc = calloc(DCACHE, sizeof *dc);
 +        if (dc) { dcache = dc; pthread_setspecific(g_dcache_key, dc); }
++        else return NULL;
 +    }
 +    return dc;
 +}
@@ -39,7 +67,7 @@ index e4596fc..a2a35ad 100644
  
  __attribute__((noinline)) static GuestFn dispatch_slow(Cpu *c) {
      uint64_t pc = c->pc;
-@@ -151,9 +170,12 @@ __attribute__((noinline)) static GuestFn dispatch_slow(Cpu *c) {
+@@ -151,9 +179,12 @@ __attribute__((noinline)) static GuestFn dispatch_slow(Cpu *c) {
          if (!pc) probe_managed_object(c->x[0], SF2C_DISPATCH_S_NULL_CALL_64A9, 0, 0);
          FATAL(SF2C_DISPATCH_S_NO_FUNCTION_AT_LLX_LR_LLX_S__A40F, pc, c->x[SF2C_DISPATCH_N_30_624B], s ? s : SF2C_DISPATCH_S_EMPTY_15C5, off);
      }
@@ -48,26 +76,71 @@ index e4596fc..a2a35ad 100644
 -    dcache[h].fn = f;
 +    DcacheEntry *dc = dcache_get();
 +    if (dc) {
-+        unsigned h = (unsigned)(pc >> SF2C_DISPATCH_N_2_D473) & (DCACHE - 1);
++        unsigned h = dcache_hash(pc);
 +        dc[h].addr = pc;
 +        dc[h].fn = f;
 +    }
      return f;
  }
  __attribute__((noinline)) static void dispatch_miss(Cpu *c) {
-@@ -163,9 +185,10 @@ __attribute__((noinline)) static void dispatch_miss(Cpu *c) {
+@@ -163,11 +194,21 @@ __attribute__((noinline)) static void dispatch_miss(Cpu *c) {
  
  // Always tail-calls, so chains of indirect jumps don't grow the host stack.
  void rt_dispatch(Cpu *c) {
-+    DcacheEntry *dc = dcache;
-     unsigned h = (unsigned)(c->pc >> SF2C_DISPATCH_N_2_D473) & (DCACHE - 1);
+-    unsigned h = (unsigned)(c->pc >> SF2C_DISPATCH_N_2_D473) & (DCACHE - 1);
 -    if (__builtin_expect(dcache[h].fn && dcache[h].addr == c->pc, 1)) {
 -        GuestFn f = dcache[h].fn;
-+    if (__builtin_expect(dc && dc[h].fn && dc[h].addr == c->pc, 1)) {
-+        GuestFn f = dc[h].fn;
-         __attribute__((musttail)) return f(c);
+-        __attribute__((musttail)) return f(c);
++    uint64_t pc = c->pc;
++#ifdef __ORBIS__
++    const DcacheEntry *dc = dcache;
++    if (__builtin_expect(dc != NULL, 1)) {
++        const DcacheEntry *e = &dc[dcache_hash(pc)];
++        if (__builtin_expect(e->addr == pc && e->fn, 1)) {
++            __attribute__((musttail)) return e->fn(c);
++        }
++    }
++#else
++    const DcacheEntry *e = &dcache[dcache_hash(pc)];
++    if (__builtin_expect(e->addr == pc && e->fn, 1)) {
++        __attribute__((musttail)) return e->fn(c);
      }
++#endif
      __attribute__((musttail)) return dispatch_miss(c);
+ }
+ 
+@@ -319,6 +360,31 @@ HLE_FUNC(SF2C_DISPATCH_S_CXA_THROW_DFEA, hle_cxa_throw) {
+ }
+ 
+ void rt_udf(Cpu *c, uint64_t pc) {
++#ifdef __ORBIS__
++    // Unity's abort observer traps after logging. Preserve the caller chain
++    // before rt_fatal_trace resets SIGABRT. Never resume after an abort.
++    uint64_t fp = c->x[29];
++    for (unsigned i = 0; i < 32 && in_guest(fp) && !(fp & 7); ++i) {
++        uint64_t next, lr;
++        if (!probe_u64(fp, &next) || !probe_u64(fp + 8, &lr)) break;
++        LOG("[guest-stack] #%u lr=%llx\n", i, (unsigned long long)lr);
++        if (next <= fp || next - fp > (8u << 20)) break;
++        fp = next;
++    }
++    if (pc == 0x70015fa2a4ull) {
++        for (unsigned i = 0; i < 6; ++i) {
++            char msg[256];
++            if (in_guest(c->x[i]) && probe_cstr(c->x[i], msg, sizeof msg))
++                LOG("[abort] arg%u %.240s\n", i, msg);
++        }
++        // The observer's x19 is the SDK abort context.
++        for (unsigned i = 0; i < 8; ++i) {
++            uint64_t v;
++            if (!in_guest(c->x[19]) || !probe_u64(c->x[19] + 8*i, &v)) break;
++            LOG("[abort] context[%u]=%llx\n", i, (unsigned long long)v);
++        }
++    }
++#endif
+     (void)c;
+     FATAL(SF2C_DISPATCH_S_UNDEFINED_INSTRUCTION_TRAP_A_D0DA, pc);
+ }
 diff --git a/runtime/hle.h b/runtime/hle.h
 index 0b24977..57d17a7 100644
 --- a/runtime/hle.h
@@ -90,6 +163,2274 @@ index 0b24977..57d17a7 100644
  #define RESET_SECTION SF2C_HLE_RESET_SECTION_C31C6D41
  #else
  #define RESET_SECTION SF2C_HLE_S_RST_M_30FC  // between the .rst$a / .rst$z markers in runtime/main.c
+diff --git a/runtime/hle/hooks.c b/runtime/hle/hooks.c
+index a6923d1..4be0aa1 100644
+--- a/runtime/hle/hooks.c
++++ b/runtime/hle/hooks.c
+@@ -163,6 +163,9 @@ static bool guest_object_named(Cpu *c, uint64_t object, const char *expected) {
+ 
+ #include "developer_hooks.inc"
+ #include "sparring_roster_hooks.inc"
++#include "sparring_weapon_grid.inc"
++#include "sparring_hp_hooks.inc"
++#include "sparring_rounds_hooks.inc"
+ #include "lan_ui_hooks.inc"
+ #include "settings_menu_hooks.inc"
+ #include "platform_ui_hooks.inc"
+@@ -206,6 +209,9 @@ static int menu_mouse_hook(Cpu *c, uint64_t site) {
+     case SF2C_HOOKS_N_0X70000FD740ULL_A3F5: {  // current EventSystem.Update, before TickModules
+         settings_menu_pump(c);
+         lan_ui_pump(c);
++        sparring_weapon_grid_pump(c);
++        sparring_hp_pump(c);
++        sparring_rounds_pump(c);
+         unsigned width = guest_invoke2(c, SF2C_HOOKS_N_0X70015CCB90ULL_4971, 0, 0);
+         unsigned height = guest_invoke2(c, SF2C_HOOKS_N_0X70015CCC00ULL_3E02, 0, 0);
+         MenuMouse previous = menu_mouse;
+@@ -266,8 +272,14 @@ static int menu_mouse_hook(Cpu *c, uint64_t site) {
+ }
+ 
+ int rt_hook(Cpu *c, uint64_t site) {
++    int hp_result = sparring_hp_hook(c, site);
++    if (hp_result >= 0) return hp_result;
++    int rounds_result = sparring_rounds_hook(c, site);
++    if (rounds_result >= 0) return rounds_result;
+     int sparring_result = sparring_roster_hook(c, site);
+     if (sparring_result >= 0) return sparring_result;
++    int weapon_grid_result = sparring_weapon_grid_hook(c, site);
++    if (weapon_grid_result >= 0) return weapon_grid_result;
+     int campaign_result = campaign_replay_hook(c, site);
+     if (campaign_result >= 0) return campaign_result;
+     int platform_result = platform_ui_hook(c, site);
+diff --git a/runtime/hle/sparring_catalog_data.h b/runtime/hle/sparring_catalog_data.h
+new file mode 100644
+index 0000000..f788cf6
+--- /dev/null
++++ b/runtime/hle/sparring_catalog_data.h
+@@ -0,0 +1,135 @@
++/* Auto-generated verified PvP balanced weapon & campaign arena tables (do not hand-edit). */
++#pragma once
++#include <stdint.h>
++
++#define SPARRING_EXTRA_WEAPON_COUNT 66u
++#define SPARRING_EXTRA_ARENA_COUNT  22u
++#define SPARRING_TOTAL_ARENA_COUNT  42u /* 20 vanilla + 22 campaign */
++
++typedef struct {
++    const char *perk_name;
++    const char *set_attrs;
++} SparringPerkTuning;
++
++/* Strictly balanced to match Nekki vanilla pvpSettings.xml tuning (no campaign 250% lifesteal / 5s stun). */
++static const SparringPerkTuning k_sparring_perk_tuning[] = {
++    { NULL, NULL },
++    { "PERK_ITEM_SPECIAL_LIFESTEAL_WEAPON", "Aspect=\"1500\" Base=\"10000\" Chance=\"0.2\"" },
++    { "PERK_ITEM_SPECIAL_STUN_WEAPON", "Aspect=\"1000\" Frames=\"90\"" },
++    { "PERK_ITEM_SPECIAL_BLEEDING_WEAPON", "Aspect=\"1500\" ChanceFactor=\"1.06\"" },
++    { "PERK_ITEM_SPECIAL_INTOXICATION_WEAPON", "Aspect=\"1500\" ChanceFactor=\"1.06\"" },
++    { "PERK_ITEM_SPECIAL_BLOODRAGE_WEAPON", "Aspect=\"1000\" Chance=\"0.15\"" },
++    { "PERK_ITEM_SPECIAL_OVERHEAT_WEAPON", "Aspect=\"1235\" ChanceFactor=\"1.0\"" },
++    { "PERK_ITEM_SPECIAL_PRECISION_WEAPON", "Aspect=\"1500\" Chance=\"0.15\"" },
++    { "PERK_ITEM_SPECIAL_TIME_BOMB_WEAPON", "Aspect=\"0\" Base=\"0.6\" ChanceFactor=\"2.5\"" },
++    { "PERK_ITEM_SPECIAL_FRENZY_WEAPON", "Aspect=\"1200\" Chance=\"0.15\" Frames=\"240\"" },
++    { "PERK_ITEM_SPECIAL_WEAKNESS_WEAPON", "Aspect=\"1300\"" },
++    { "PERK_ITEM_SPECIAL_ENFEEBLE_WEAPON", "Aspect=\"1520\"" },
++    { "PERK_ITEM_SPECIAL_MAGIC_DAMAGE_RECHARGE_WEAPON", "Aspect=\"1465\"" },
++};
++
++typedef struct {
++    const char *name;
++    uint8_t perk_id;
++} SparringExtraWeapon;
++
++static const SparringExtraWeapon k_sparring_extra_weapons[SPARRING_EXTRA_WEAPON_COUNT] = {
++    { "WEAPON_NUNCHAKU", 6u },
++    { "WEAPON_KNUCKLES", 0u },
++    { "WEAPON_STEEL_BATONS", 0u },
++    { "WEAPON_NINJA_SWORD", 7u },
++    { "WEAPON_MACHETE", 10u },
++    { "WEAPON_HW17_DAGGERS", 11u },
++    { "WEAPON_DAGGERS", 4u },
++    { "WEAPON_SUPER_KUSARIGAMA", 3u },
++    { "WEAPON_NAGINATA", 5u },
++    { "WEAPON_CRESCENT_KNIVES", 6u },
++    { "WEAPON_TONFA", 9u },
++    { "WEAPON_SUPER_HAMMERS", 2u },
++    { "WEAPON_STAFF", 7u },
++    { "WEAPON_NY18_MACE", 4u },
++    { "WEAPON_KERIS", 3u },
++    { "WEAPON_SUPER_AXES", 11u },
++    { "WEAPON_SWORDS", 2u },
++    { "WEAPON_SHUANG_GOU", 4u },
++    { "WEAPON_STEEL_NUNCHAKU", 10u },
++    { "WEAPON_SUPER_SPEAR", 9u },
++    { "WEAPON_STILETTOS", 11u },
++    { "WEAPON_VAL18_PANDA", 8u },
++    { "WEAPON_BIG_SWORDS", 5u },
++    { "WEAPON_STEEL_CLAWS", 12u },
++    { "WEAPON_SUPER_BIG_SWORD", 1u },
++    { "WEAPON_CHINESE_SABERS", 9u },
++    { "WEAPON_2_HW16_SET", 3u },
++    { "WEAPON_YARI", 2u },
++    { "WEAPON_SUPER_GLAIVE", 8u },
++    { "WEAPON_WANDERER_STAFF", 10u },
++    { "WEAPON_BUTTERFLY_SWORDS", 5u },
++    { "WEAPON_HW17_STAFF", 12u },
++    { "WEAPON_LABRYS_AXES", 7u },
++    { "WEAPON_VAL17_FANS", 4u },
++    { "WEAPON_GOLDEN_KATANA", 11u },
++    { "WEAPON_SUPER_KHOPESH", 3u },
++    { "WEAPON_MACES", 9u },
++    { "WEAPON_TWO_HANDED_CUDGEL", 10u },
++    { "WEAPON_GLAIVE", 1u },
++    { "WEAPON_CHNY18_STAFF", 6u },
++    { "WEAPON_SUPER_KNUCKLES", 11u },
++    { "WEAPON_HEAVY_KUSARIGAMA", 7u },
++    { "WEAPON_NY18_AXES", 2u },
++    { "WEAPON_VAL17_SAI", 12u },
++    { "WEAPON_TWO_HANDED_MACE", 5u },
++    { "WEAPON_SUPER_STAFF", 8u },
++    { "WEAPON_SILVER_GLAIVE", 4u },
++    { "WEAPON_DADAO", 7u },
++    { "WEAPON_BATTLE_HAMMERS", 9u },
++    { "WEAPON_SUPER_SAI", 3u },
++    { "WEAPON_DADAO_JANISSARY", 5u },
++    { "WEAPON_SILVER_SPEAR", 6u },
++    { "WEAPON_VAL17_TRIDENT", 11u },
++    { "WEAPON_Z6_KNIVES", 2u },
++    { "WEAPON_SUPER_SABERS", 9u },
++    { "WEAPON_SUPER_DAISHO", 7u },
++    { "WEAPON_SUPER_LEECHES", 1u },
++    { "WEAPON_ELEGANT_STAFF", 9u },
++    { "WEAPON_BARBED_GLAIVE", 7u },
++    { "WEAPON_SUPER_DRAGON_TEETH", 3u },
++    { "WEAPON_KUKRIS", 5u },
++    { "WEAPON_FLAYER_CLAWS", 6u },
++    { "WEAPON_QUENCHED_SAI", 12u },
++    { "WEAPON_KEEN_KATANA", 9u },
++    { "WEAPON_SUPER_FANS", 11u },
++    { "WEAPON_C2_Z2_MONK_KATAR", 0u },
++};
++
++typedef struct {
++    const char *id;
++    const char *loc_key;
++    const char *music;
++    const char *fr_label; /* NULL => use native fra.xml localization */
++} SparringExtraArena;
++
++static const SparringExtraArena k_sparring_extra_arenas[SPARRING_EXTRA_ARENA_COUNT] = {
++    { "arena", "loc_arena", "fight5_ninja_in_the_night", "ARÈNE" },
++    { "autumn", "loc_autumn", "fight2_blade_dance", "AUTOMNE" },
++    { "bamboo_grove", "loc_bamboo_grove", "fight1_samurai_spirit", "FORÊT DE BAMBOUS" },
++    { "battlefield", "loc_battlefield", "fight11_ronin", "CHAMP DE BATAILLE" },
++    { "burning_town", "loc_burning_town", "fight23_burning_town", NULL },
++    { "castle_and_bridge", "loc_castle_and_bridge", "fight12_deadly_smoke", "CHÂTEAU ET PONT" },
++    { "cave", "loc_cave", "fight17_cave", "CAVERNE" },
++    { "chess_yard", "loc_chess_yard", "fight13_old_sensei", "COUR D'ÉCHECS" },
++    { "dark_room", "loc_dark_room", "fight21_lesson_in_the_dark_room", "SALLE OBSCURE" },
++    { "flowers_field", "loc_flowers_field", "fight16_the_battlefield_flowers", "CHAMP DE FLEURS" },
++    { "flying_rocks", "loc_flying_rocks", "fight28_flying_rocks", "ROCHERS VOLANTS" },
++    { "graveyard_ships", "loc_graveyard_ships", "fight31_graveyard_ships", NULL },
++    { "ice_cave", "loc_ice_cave", "fight7_fat_boss", NULL },
++    { "mountain", "loc_mountain", "fight1_samurai_spirit", "MONTAGNE" },
++    { "night_bridge", "loc_night_bridge", "fight3_vengeance", "PONT NOCTURNE" },
++    { "pink_lake", "loc_pink_lake", "fight11_ronin", "LAC ROSE" },
++    { "ruins_village", "loc_ruins_village", "fight24_ruins_village", "VILLAGE EN RUINES" },
++    { "sakura", "loc_sakura", "fight2_blade_dance", "CERISIERS" },
++    { "skyport", "loc_skyport", "fight1_samurai_spirit", "PORT CÉLESTE" },
++    { "stone_forest", "loc_stone_forest", "fight33_stone_forest", "FORÊT DE PIERRE" },
++    { "swamp", "loc_swamp", "fight9_master_skills", "MARAIS" },
++    { "village", "loc_village", "fight6_sparring", "VILLAGE" },
++};
+diff --git a/runtime/hle/sparring_hp_hooks.inc b/runtime/hle/sparring_hp_hooks.inc
+new file mode 100644
+index 0000000..7a793a3
+--- /dev/null
++++ b/runtime/hle/sparring_hp_hooks.inc
+@@ -0,0 +1,570 @@
++/* Local 1v1 per-player HP multiplier (x1 / x2 / x3 / x4, default ALWAYS x1).
++ * 100% native SF2 assets & majallab font:
++ *  - 4th tab slot inside PhaseBox/PhaseList (ui/skills/iconheart) inside the
++ *    original 572px ribbon height (zero overlap on roster, native DOTween slide).
++ *  - Strictly 1-by-1 top-to-bottom Triangle cycle:
++ *      Normal:       Character (2) -> Heart HP (3) -> Weapon (0) -> Perks (1) -> Character (2)
++ *      Shadow/Titan: Character (2) -> Heart HP (3) -> Perks (1)  -> Character (2)
++ *  - Open HP phase inside PhaseBox/PhaseContainer directly on parchment (zero box):
++ *    <- [IconHeart_Blue/Red] x1..x4 -> (Arrow_icon + cloned CharacterName/PhaseLabel).
++ *  - Closed reminder badge inside PhaseCharacter right below CharacterName:
++ *    [small IconHeart_Blue/Red] x2/x3/x4 (completely hidden when x1).
++ *  - Self-healing sync in pump + OnActivated guard so Line_box_hp and SF2HpPhase
++ *    can NEVER desync when vanilla code resets _currentPhase directly.
++ *  - PvP-only combat hook inside GameUtils.PrepareFight (CreateFightPVP branch,
++ *    0x7000D44C54): zero impact on Campaign/Raids/Dojo; all enchantments/perks
++ *    (Regen, Rejuv, Bleeding, Poison, Lifesteal, TimeBomb, Bloodrage, DamageReturn,
++ *    Enlightenment, Desperate) natively run in raw x1 HP units (DamageConverter
++ *    independent of TotalLife). */
++
++enum {
++    HP_MAX_MULT           = 4u,
++    HP_TR_SETSIBLING      = 0x70015D9F50ULL,
++    HP_TR_SETLOCALSCALE   = 0x70015D8AE0ULL,
++    HP_PHASEITEM_ISACTIVE = 0x7000E47640ULL,
++    HP_PHASEITEM_HIDE     = 0x7000E476B0ULL,
++    HP_SHOW_PHASELIST     = 0x7000E46C00ULL,
++    HP_RESET_TOTAL_LIFE   = 0x7000EA31B0ULL,
++};
++
++typedef struct {
++    uint64_t bound_box;
++    uint64_t tab_icon_img;  /* Image* for Line_box_hp (IconHeart) */
++    uint64_t panel_go;      /* GameObject* SF2HpPhase inside PhaseContainer */
++    uint64_t panel_rt;      /* RectTransform* SF2HpPhase */
++    uint64_t panel_lbl;     /* LabelAlias* "x1".."x4" */
++    uint64_t arrow_l_img;   /* Image* left Arrow_icon */
++    uint64_t arrow_r_img;   /* Image* right Arrow_icon (mirrored) */
++    uint64_t badge_go;      /* GameObject* SF2HpBadge inside PhaseCharacter */
++    uint64_t badge_lbl;     /* LabelAlias* "x2".."x4" */
++    bool built;
++} SparringHpUi;
++
++static uint64_t g_hp_char_module;
++static uint32_t g_hp_mult[2] = { 1u, 1u };
++static bool g_hp_open[2];
++static bool g_hp_in_show_phase;
++static SparringHpUi g_hp_ui[2];
++
++RT_ON_RESET(reset_sparring_hp) {
++    g_hp_char_module = 0;
++    g_hp_mult[0] = 1u;
++    g_hp_mult[1] = 1u;
++    g_hp_open[0] = false;
++    g_hp_open[1] = false;
++    g_hp_in_show_phase = false;
++    memset(g_hp_ui, 0, sizeof g_hp_ui);
++}
++
++static void hp_set_pos_size(Cpu *c, uint64_t rt, float ax, float ay,
++                            float px, float py, float sx, float sy) {
++    if (!rt) return;
++    guest_set_vec2(c, WG_RT_ANCHORMIN, rt, ax, ay);
++    guest_set_vec2(c, WG_RT_ANCHORMAX, rt, ax, ay);
++    guest_set_vec2(c, WG_RT_PIVOT, rt, 0.5f, 0.5f);
++    guest_set_vec2(c, WG_RT_ANCHOREDPOS, rt, px, py);
++    guest_set_vec2(c, WG_RT_SIZEDELTA, rt, sx, sy);
++}
++
++static void hp_set_local_scale(Cpu *c, uint64_t tr, float sx, float sy, float sz) {
++    if (!tr) return;
++    Cpu saved = *c;
++    c->x[0] = tr;
++    c->x[1] = 0;
++    c->v[0] = c->v[1] = c->v[2] = 0;
++    memcpy(&c->v[0], &sx, sizeof sx);
++    memcpy(&c->v[1], &sy, sizeof sy);
++    memcpy(&c->v[2], &sz, sizeof sz);
++    guest_call(c, HP_TR_SETLOCALSCALE);
++    *c = saved;
++}
++
++static uint64_t hp_load_sprite(Cpu *c, const char *folder, const char *name) {
++    return guest_invoke4(c, WG_RES_GETSPRITE, 0,
++                         guest_string(c, folder), guest_string(c, name), 0);
++}
++
++static void hp_destroy_child_if_exists(Cpu *c, uint64_t parent_tr, const char *name) {
++    if (!parent_tr) return;
++    uint64_t existing = guest_invoke2(c, WG_TR_FIND, parent_tr, guest_string(c, name));
++    if (!existing) return;
++    uint64_t go = guest_invoke2(c, WG_COMP_GAMEOBJECT, existing, 0);
++    if (go && wg_is_alive(c, go))
++        guest_invoke2(c, WG_OBJ_DESTROY, 0, go);
++}
++
++static uint64_t hp_make_img_px(Cpu *c, uint64_t src_comp, uint64_t parent_rt, uint64_t img_type,
++                               const char *name, float ax, float ay,
++                               float px, float py, float sx, float sy,
++                               uint64_t sprite, float r, float g, float b, float a) {
++    uint64_t img = sparring_create_graphic(c, src_comp, parent_rt, img_type, name);
++    if (!img) return 0;
++    uint64_t rt = guest_invoke2(c, WG_COMP_TRANSFORM, img, 0);
++    hp_set_pos_size(c, rt, ax, ay, px, py, sx, sy);
++    hp_set_local_scale(c, rt, 1.0f, 1.0f, 1.0f);
++    guest_invoke2(c, WG_IMG_SETSPRITE, img, sprite);
++    wg_set_color(c, img, r, g, b, a);
++    return img;
++}
++
++static uint64_t hp_clone_label_px(Cpu *c, uint64_t src_lbl, uint64_t parent_rt,
++                                  float ax, float ay, float px, float py, float sx, float sy,
++                                  int font_size, int align,
++                                  float r, float g, float b, float a) {
++    if (!src_lbl || !parent_rt) return 0;
++    uint64_t lbl = guest_invoke4(c, WG_OBJ_INSTANTIATE, 0, src_lbl, parent_rt, 0);
++    if (!lbl) return 0;
++    uint64_t go = guest_invoke2(c, WG_COMP_GAMEOBJECT, lbl, 0);
++    if (go) guest_invoke2(c, WG_GO_SETACTIVE, go, 1);
++    uint64_t rt = guest_invoke2(c, WG_COMP_TRANSFORM, lbl, 0);
++    hp_set_pos_size(c, rt, ax, ay, px, py, sx, sy);
++    hp_set_local_scale(c, rt, 1.0f, 1.0f, 1.0f);
++    guest_invoke2(c, WG_LABEL_SETMODE, lbl, 1); /* raw/untranslated text mode */
++    guest_invoke2(c, WG_LABEL_SETFONTSIZE, lbl, (uint64_t)font_size);
++    uint64_t txt_type = guest_invoke2(c, WG_TYPE_GET, 0,
++                                      guest_string(c, "UnityEngine.UI.Text, UnityEngine.UI"));
++    uint64_t txt = txt_type ? guest_invoke2(c, WG_COMP_GETCOMP, lbl, txt_type) : 0;
++    if (txt) {
++        guest_invoke2(c, WG_TEXT_SETALIGN, txt, (uint64_t)align);
++        wg_set_color(c, txt, r, g, b, a);
++    }
++    return lbl;
++}
++
++static uint64_t hp_find_src_label(Cpu *c, uint64_t pc, uint64_t pw) {
++    uint64_t src_tr = 0;
++    if (pc) {
++        uint64_t pc_tr = guest_invoke2(c, WG_COMP_TRANSFORM, pc, 0);
++        if (pc_tr) src_tr = guest_invoke2(c, WG_TR_FIND, pc_tr, guest_string(c, "CharacterName"));
++    }
++    if (!src_tr && pw) {
++        uint64_t pw_tr = guest_invoke2(c, WG_COMP_TRANSFORM, pw, 0);
++        if (pw_tr) src_tr = guest_invoke2(c, WG_TR_FIND, pw_tr, guest_string(c, "PhaseLabel"));
++    }
++    if (!src_tr) return 0;
++    uint64_t lbl_type = guest_invoke2(c, WG_TYPE_GET, 0,
++                                      guest_string(c, "Nekki.SF2.GUI.LabelAlias, Assembly-CSharp"));
++    return lbl_type ? guest_invoke2(c, WG_COMP_GETCOMP, src_tr, lbl_type) : 0;
++}
++
++static void hp_refresh_ui(Cpu *c, unsigned p) {
++    if (p > 1) return;
++    SparringHpUi *ui = &g_hp_ui[p];
++    if (!ui->built) return;
++    uint32_t mult = g_hp_mult[p];
++    if (mult < 1u) mult = 1u;
++    if (mult > HP_MAX_MULT) mult = HP_MAX_MULT;
++
++    char buf[8];
++    snprintf(buf, sizeof buf, "x%u", mult);
++
++    if (ui->tab_icon_img && wg_is_alive(c, ui->tab_icon_img)) {
++        if (g_hp_open[p])
++            wg_set_color(c, ui->tab_icon_img, 1.00f, 0.94f, 0.72f, 1.00f);
++        else
++            wg_set_color(c, ui->tab_icon_img, 0.54f, 0.47f, 0.39f, 0.80f);
++    }
++    if (ui->panel_go && wg_is_alive(c, ui->panel_go)) {
++        guest_invoke2(c, WG_GO_SETACTIVE, ui->panel_go, g_hp_open[p] ? 1 : 0);
++        if (g_hp_open[p] && ui->panel_rt && wg_is_alive(c, ui->panel_rt))
++            guest_invoke2(c, WG_TR_SETLASTSIBLING, ui->panel_rt, 0);
++        if (ui->panel_lbl && wg_is_alive(c, ui->panel_lbl))
++            guest_invoke2(c, WG_LABEL_SETALIAS, ui->panel_lbl, guest_string(c, buf));
++        if (ui->arrow_l_img && wg_is_alive(c, ui->arrow_l_img))
++            wg_set_color(c, ui->arrow_l_img, 1.0f, 1.0f, 1.0f, mult > 1u ? 0.95f : 0.22f);
++        if (ui->arrow_r_img && wg_is_alive(c, ui->arrow_r_img))
++            wg_set_color(c, ui->arrow_r_img, 1.0f, 1.0f, 1.0f, mult < HP_MAX_MULT ? 0.95f : 0.22f);
++    }
++    if (ui->badge_go && wg_is_alive(c, ui->badge_go)) {
++        bool show_badge = (mult > 1u);
++        guest_invoke2(c, WG_GO_SETACTIVE, ui->badge_go, show_badge ? 1 : 0);
++        if (show_badge && ui->badge_lbl && wg_is_alive(c, ui->badge_lbl))
++            guest_invoke2(c, WG_LABEL_SETALIAS, ui->badge_lbl, guest_string(c, buf));
++    }
++}
++
++static bool hp_build(Cpu *c, unsigned p, uint64_t module, uint64_t box) {
++    if (p > 1 || !module || !box) return false;
++    SparringHpUi *ui = &g_hp_ui[p];
++    if (ui->built && ui->bound_box == box && wg_is_alive(c, ui->panel_go)) return true;
++    memset(ui, 0, sizeof *ui);
++
++    uint64_t box_tr = guest_invoke2(c, WG_COMP_TRANSFORM, box, 0);
++    uint64_t img_type = guest_invoke2(c, WG_TYPE_GET, 0,
++                                      guest_string(c, "UnityEngine.UI.Image, UnityEngine.UI"));
++    if (!box_tr || !img_type) return false;
++
++    uint64_t phase_list = guest_invoke2(c, WG_TR_FIND, box_tr, guest_string(c, "PhaseList"));
++    uint64_t phase_cont = guest_invoke2(c, WG_TR_FIND, box_tr, guest_string(c, "PhaseContainer"));
++    uint64_t pw = wg_phase_at(box, 0);
++    uint64_t pc = wg_phase_at(box, 2);
++    if (!phase_list || !phase_cont || !pc) return false;
++
++    /* Load 100% native SF2 sprites (verified in globalgamemanagers ResourceManager). */
++    uint64_t sp_heart      = hp_load_sprite(c, "ui/skills/", "iconheart");
++    uint64_t sp_heart_col  = hp_load_sprite(c, "ui/skills/", p == 0 ? "iconheart_blue" : "iconheart_red");
++    uint64_t sp_arrow      = hp_load_sprite(c, "ui/icons/",  "arrow_icon");
++    if (!sp_arrow) sp_arrow = wg_atlas_sprite(c, "Hints.Arrow");
++    if (!sp_heart_col) sp_heart_col = sp_heart;
++
++    /* 1. Upgrade PhaseList into 4 compact slots inside the EXACT original 572px height. */
++    if (!guest_invoke2(c, WG_TR_FIND, phase_list, guest_string(c, "Line_box_hp"))) {
++        uint64_t bg = guest_invoke2(c, WG_TR_FIND, phase_list, guest_string(c, "Background"));
++        if (bg) guest_invoke2(c, HP_TR_SETSIBLING, bg, 0);
++
++        uint64_t mask = hp_make_img_px(c, box, phase_list, img_type, "SF2HpRibbonMask",
++                                       0.5f, 0.5f, -3.7f, 56.0f, 134.0f, 444.0f,
++                                       0, 0.22f, 0.16f, 0.10f, 1.0f);
++        if (mask) {
++            uint64_t rt = guest_invoke2(c, WG_COMP_TRANSFORM, mask, 0);
++            guest_invoke2(c, HP_TR_SETSIBLING, rt, 1);
++        }
++        const float dr = (p == 0) ? 0.26f : 0.94f;
++        const float dg = (p == 0) ? 0.65f : 0.56f;
++        const float db = (p == 0) ? 0.96f : 0.18f;
++        static const float div_y[3] = { 171.0f, 57.0f, -57.0f };
++        for (unsigned d = 0; d < 3; ++d) {
++            char dname[16];
++            snprintf(dname, sizeof dname, "SF2HpDiv_%u", d);
++            uint64_t div = hp_make_img_px(c, box, phase_list, img_type, dname,
++                                          0.5f, 0.5f, -3.7f, div_y[d], 136.0f, 4.0f,
++                                          0, dr, dg, db, 0.82f);
++            if (div) {
++                uint64_t rt = guest_invoke2(c, WG_COMP_TRANSFORM, div, 0);
++                guest_invoke2(c, HP_TR_SETSIBLING, rt, 2 + d);
++            }
++        }
++
++        static const char *const slot_names[3] = { "Line_box_weapons", "Line_box_perks", "Line_box_char" };
++        static const char *const icon_names[3] = { "phaseIconWeapon", "phaseIconPerks", "phaseIconCharacter" };
++        static const float slot_y[3] = { 228.0f, 114.0f, 0.0f };
++        static const float icon_y[3] = { -4.0f, 0.0f, 0.0f };
++        for (unsigned i = 0; i < 3; ++i) {
++            uint64_t slot = guest_invoke2(c, WG_TR_FIND, phase_list, guest_string(c, slot_names[i]));
++            if (!slot) continue;
++            hp_set_pos_size(c, slot, 0.5f, 0.5f, 0.0f, slot_y[i], 157.5f, 114.0f);
++            uint64_t icon = guest_invoke2(c, WG_TR_FIND, slot, guest_string(c, icon_names[i]));
++            if (icon) hp_set_pos_size(c, icon, 0.5f, 0.5f, 0.0f, icon_y[i], 90.0f, 90.0f);
++        }
++
++        uint64_t hp_tab = hp_make_img_px(c, box, phase_list, img_type, "Line_box_hp",
++                                         0.5f, 0.5f, 0.0f, -114.0f, 82.0f, 82.0f,
++                                         sp_heart, 0.54f, 0.47f, 0.39f, 0.80f);
++        if (hp_tab) guest_invoke2(c, WG_IMG_PRESERVEASP, hp_tab, 1);
++        ui->tab_icon_img = hp_tab;
++
++        uint64_t hint = guest_invoke2(c, WG_TR_FIND, phase_list, guest_string(c, "HintButton"));
++        if (hint) guest_invoke2(c, WG_TR_SETLASTSIBLING, hint, 0);
++    } else {
++        uint64_t existing = guest_invoke2(c, WG_TR_FIND, phase_list, guest_string(c, "Line_box_hp"));
++        if (existing) ui->tab_icon_img = guest_invoke2(c, WG_COMP_GETCOMP, existing, img_type);
++    }
++
++    /* Clean any stale panel / badge from a previous CharacterSelect visit on reused PhaseBox. */
++    const char *panel_name = (p == 0) ? "SF2HpPhase_P1" : "SF2HpPhase_P2";
++    const char *badge_name = (p == 0) ? "SF2HpBadge_P1" : "SF2HpBadge_P2";
++    hp_destroy_child_if_exists(c, phase_cont, panel_name);
++
++    uint64_t src_lbl = hp_find_src_label(c, pc, pw);
++
++    /* 2. Open HP selector panel inside PhaseContainer: ZERO box, ZERO extra text!
++     *    Centered in each player's open parchment zone (clear of PhaseList). */
++    uint64_t panel_img = wg_make_img(c, box, phase_cont, img_type,
++                                     panel_name,
++                                     0.0f, 0.0f, 1.0f, 1.0f, 0, 0.0f, 0.0f, 0.0f, 0.0f);
++    if (!panel_img) return false;
++    uint64_t panel_rt = guest_invoke2(c, WG_COMP_TRANSFORM, panel_img, 0);
++    hp_set_local_scale(c, panel_rt, 1.0f, 1.0f, 1.0f);
++    guest_invoke2(c, WG_TR_SETLASTSIBLING, panel_rt, 0);
++    ui->panel_rt = panel_rt;
++    ui->panel_go = guest_invoke2(c, WG_COMP_GAMEOBJECT, panel_img, 0);
++
++    const float cx = (p == 0) ? -126.0f : 132.0f;
++    const float cy = -36.0f;
++
++    uint64_t arr_l = hp_make_img_px(c, box, panel_rt, img_type, "HpLeftArrow",
++                                    0.5f, 0.5f, cx - 236.0f, cy, 68.0f, 126.0f,
++                                    sp_arrow, 1.0f, 1.0f, 1.0f, 0.22f);
++    if (arr_l) guest_invoke2(c, WG_IMG_PRESERVEASP, arr_l, 1);
++    ui->arrow_l_img = arr_l;
++
++    uint64_t heart = hp_make_img_px(c, box, panel_rt, img_type, "HpHeart",
++                                    0.5f, 0.5f, cx - 68.0f, cy + 4.0f, 124.0f, 124.0f,
++                                    sp_heart_col, 1.0f, 1.0f, 1.0f, 1.0f);
++    if (heart) guest_invoke2(c, WG_IMG_PRESERVEASP, heart, 1);
++
++    ui->panel_lbl = hp_clone_label_px(c, src_lbl, panel_rt,
++                                      0.5f, 0.5f, cx + 100.0f, cy - 2.0f, 196.0f, 150.0f,
++                                      112, 3 /* MiddleLeft */,
++                                      0.12f, 0.08f, 0.05f, 1.0f);
++
++    uint64_t arr_r = hp_make_img_px(c, box, panel_rt, img_type, "HpRightArrow",
++                                    0.5f, 0.5f, cx + 236.0f, cy, 68.0f, 126.0f,
++                                    sp_arrow, 1.0f, 1.0f, 1.0f, 0.95f);
++    if (arr_r) {
++        guest_invoke2(c, WG_IMG_PRESERVEASP, arr_r, 1);
++        uint64_t arr_r_tr = guest_invoke2(c, WG_COMP_TRANSFORM, arr_r, 0);
++        hp_set_local_scale(c, arr_r_tr, -1.0f, 1.0f, 1.0f);
++    }
++    ui->arrow_r_img = arr_r;
++
++    /* 3. Closed reminder badge inside PhaseCharacter right below CharacterName (hidden when x1). */
++    uint64_t pc_tr = guest_invoke2(c, WG_COMP_TRANSFORM, pc, 0);
++    if (pc_tr) {
++        hp_destroy_child_if_exists(c, pc_tr, badge_name);
++        const float ax = (p == 0) ? 0.0f : 1.0f;
++        const float bx = (p == 0) ? 124.0f : -124.0f;
++        uint64_t b_root = hp_make_img_px(c, box, pc_tr, img_type,
++                                         badge_name,
++                                         ax, 0.5f, bx, 46.0f, 180.0f, 60.0f,
++                                         0, 0.0f, 0.0f, 0.0f, 0.0f);
++        if (b_root) {
++            uint64_t b_rt = guest_invoke2(c, WG_COMP_TRANSFORM, b_root, 0);
++            ui->badge_go = guest_invoke2(c, WG_COMP_GAMEOBJECT, b_root, 0);
++            if (p == 0) {
++                uint64_t bh = hp_make_img_px(c, box, b_rt, img_type, "BadgeHeart",
++                                             0.0f, 0.5f, 28.0f, 0.0f, 48.0f, 48.0f,
++                                             sp_heart_col, 1.0f, 1.0f, 1.0f, 1.0f);
++                if (bh) guest_invoke2(c, WG_IMG_PRESERVEASP, bh, 1);
++                ui->badge_lbl = hp_clone_label_px(c, src_lbl, b_rt,
++                                                  0.0f, 0.5f, 118.0f, -2.0f, 120.0f, 64.0f,
++                                                  52, 3 /* MiddleLeft */,
++                                                  0.12f, 0.08f, 0.05f, 1.0f);
++            } else {
++                uint64_t bh = hp_make_img_px(c, box, b_rt, img_type, "BadgeHeart",
++                                             1.0f, 0.5f, -28.0f, 0.0f, 48.0f, 48.0f,
++                                             sp_heart_col, 1.0f, 1.0f, 1.0f, 1.0f);
++                if (bh) guest_invoke2(c, WG_IMG_PRESERVEASP, bh, 1);
++                ui->badge_lbl = hp_clone_label_px(c, src_lbl, b_rt,
++                                                  1.0f, 0.5f, -118.0f, -2.0f, 120.0f, 64.0f,
++                                                  52, 5 /* MiddleRight */,
++                                                  0.12f, 0.08f, 0.05f, 1.0f);
++            }
++        }
++    }
++
++    ui->bound_box = box;
++    ui->built = true;
++    hp_refresh_ui(c, p);
++    LOG("[sparring-hp] P%u built: sp_h=%llx sp_hc=%llx sp_arr=%llx panel=%llx lbl=%llx\n",
++        p + 1u, (unsigned long long)sp_heart, (unsigned long long)sp_heart_col,
++        (unsigned long long)sp_arrow, (unsigned long long)ui->panel_go,
++        (unsigned long long)ui->panel_lbl);
++    return true;
++}
++
++static int hp_player_for_box(uint64_t box) {
++    if (!g_hp_char_module || !box) return -1;
++    if (wg_phase_box(g_hp_char_module, 0) == box) return 0;
++    if (wg_phase_box(g_hp_char_module, 1) == box) return 1;
++    return -1;
++}
++
++static void hp_set_open(Cpu *c, unsigned p, bool open) {
++    if (p > 1) return;
++    g_hp_open[p] = open;
++    hp_refresh_ui(c, p);
++}
++
++static void sparring_hp_free(Cpu *c) {
++    /* Free UI handles only; preserve g_hp_mult[] across CharacterSelect -> LocationSelect -> Fight! */
++    for (unsigned p = 0; p < 2; ++p) {
++        if (g_hp_ui[p].panel_go && wg_is_alive(c, g_hp_ui[p].panel_go))
++            guest_invoke2(c, WG_OBJ_DESTROY, 0, g_hp_ui[p].panel_go);
++        if (g_hp_ui[p].badge_go && wg_is_alive(c, g_hp_ui[p].badge_go))
++            guest_invoke2(c, WG_OBJ_DESTROY, 0, g_hp_ui[p].badge_go);
++        memset(&g_hp_ui[p], 0, sizeof g_hp_ui[p]);
++        g_hp_open[p] = false;
++    }
++    g_hp_char_module = 0;
++}
++
++static void sparring_hp_pump(Cpu *c) {
++    if (!g_hp_char_module) return;
++    if (!wg_is_alive(c, g_hp_char_module)) {
++        g_hp_char_module = 0;
++        g_hp_open[0] = g_hp_open[1] = false;
++        memset(g_hp_ui, 0, sizeof g_hp_ui);
++        return;
++    }
++    for (unsigned p = 0; p < 2; ++p) {
++        uint64_t box = wg_phase_box(g_hp_char_module, p);
++        if (!box || !wg_is_alive(c, box)) continue;
++        if (!g_hp_ui[p].built || g_hp_ui[p].bound_box != box || !wg_is_alive(c, g_hp_ui[p].panel_go))
++            hp_build(c, p, g_hp_char_module, box);
++
++        /* Self-healing sync: if Ready or vanilla code directly reopened any PhaseItem
++         * (OnActivated / SelectCurrentItem / SetSecondPlayerAvailable), close HP cleanly. */
++        if (g_hp_open[p]) {
++            bool conflict = (LD8(box + 0x50ULL) != 0) || (LD32(box + 0x54ULL) != 2u);
++            if (!conflict) {
++                for (unsigned i = 0; i < 3u; ++i) {
++                    uint64_t ph = wg_phase_at(box, i);
++                    if (ph && (guest_invoke2(c, HP_PHASEITEM_ISACTIVE, ph, 0) & 1u) != 0) {
++                        conflict = true;
++                        break;
++                    }
++                }
++            }
++            if (conflict)
++                hp_set_open(c, p, false);
++        }
++    }
++}
++
++static void hp_apply_to_model(Cpu *c, uint64_t model, unsigned p) {
++    if (!model || p > 1) return;
++    uint32_t mult = g_hp_mult[p];
++    if (mult <= 1u) return; /* Default x1 -> ZERO writes, 100% vanilla! */
++    if (mult > HP_MAX_MULT) mult = HP_MAX_MULT;
++
++    float total = 0.0f;
++    uint32_t bits = LD32(model + 0xDCULL); /* ModelParameters.TotalLife */
++    memcpy(&total, &bits, sizeof total);
++    if (!(total > 0.0f && total < 10000000.0f)) return;
++
++    total *= (float)mult;
++    memcpy(&bits, &total, sizeof bits);
++    ST32(model + 0xDCULL, bits); /* TotalLife */
++    ST32(model + 0xD8ULL, bits); /* RoundLife */
++    guest_invoke2(c, HP_RESET_TOTAL_LIFE, model, 0); /* ResetToTotalLife -> sets ObscuredFloat _CurrentLife */
++    LOG("[sparring-hp] P%u HP x%u applied -> TotalLife=%.1f (enchantments fixed at x1)\n",
++        p + 1u, mult, total);
++}
++
++/* Forward declaration from sparring_rounds_hooks.inc */
++static void sparring_rounds_reset_default(void);
++static void sparring_rounds_apply_pvp(uint64_t fight_list, uint64_t p1, uint64_t p2);
++
++static int sparring_hp_hook(Cpu *c, uint64_t site) {
++    switch (site) {
++    case 0x7000E43410ULL: /* CharacterSelectModule.InitContents */
++        g_hp_char_module = c->x[0];
++        /* Always default to x1 HP & BO3 on fresh 1v1 entry. */
++        g_hp_mult[0] = 1u;
++        g_hp_mult[1] = 1u;
++        g_hp_open[0] = false;
++        g_hp_open[1] = false;
++        memset(g_hp_ui, 0, sizeof g_hp_ui);
++        sparring_rounds_reset_default();
++        return -1; /* Let sparring_weapon_grid_hook and vanilla InitContents run! */
++
++    case 0x7000E43000ULL: /* CharacterSelectModule.OnActivated */
++        g_hp_char_module = c->x[0];
++        /* Vanilla OnActivated forces both PhaseBoxes to Character (2); keep HP closed & synced. */
++        for (unsigned p = 0; p < 2; ++p)
++            hp_set_open(c, p, false);
++        return -1; /* Let lan_ui_hook and vanilla OnActivated run! */
++
++    case 0x7000E46A90ULL: { /* PhaseBox.NextPhase — strict 1-by-1 top-to-bottom cycle! */
++        if (sparring_changing_phase) return -1;
++        uint64_t box = c->x[0];
++        int p = hp_player_for_box(box);
++        if (p < 0) return -1;
++        if (LD8(box + 0x50ULL) != 0) return -1; /* Already Ready */
++
++        if (g_hp_open[p]) {
++            /* From Heart HP (Slot 3) -> wrap cleanly to top Slot 0 Weapon
++             * (sparring_roster_hook's ShowPhase auto-promotes 0 -> 1 Perks on Shadow/Titan!). */
++            hp_set_open(c, (unsigned)p, false);
++            if (!g_hp_in_show_phase) {
++                g_hp_in_show_phase = true;
++                guest_invoke2(c, WG_SHOW_PHASE, box, 0);
++                g_hp_in_show_phase = false;
++            }
++            c->x[0] = LD32(box + 0x54ULL);
++            return 1;
++        }
++        /* From Character (Slot 2) -> step 1 slot down to Heart HP (Slot 3), keeping _currentPhase=2. */
++        if (LD32(box + 0x54ULL) == 2u) {
++            if (!g_hp_ui[p].built || g_hp_ui[p].bound_box != box || !wg_is_alive(c, g_hp_ui[p].panel_go))
++                hp_build(c, (unsigned)p, g_hp_char_module, box);
++            if (g_hp_ui[p].built && wg_is_alive(c, g_hp_ui[p].panel_go)) {
++                for (unsigned i = 0; i < 3u; ++i) {
++                    uint64_t ph = wg_phase_at(box, i);
++                    if (ph) guest_invoke2(c, HP_PHASEITEM_HIDE, ph, 0);
++                }
++                hp_set_open(c, (unsigned)p, true);
++                guest_invoke2(c, WG_SFX_FOCUS, 0, 0);
++                guest_invoke2(c, HP_SHOW_PHASELIST, box, 0);
++                c->x[0] = 2;
++                return 1;
++            }
++        }
++        /* Weapon (0) -> Perks (1) -> Character (2) run strictly 1-by-1 via vanilla NextPhase! */
++        return -1;
++    }
++
++    case 0x7000E46DE0ULL: { /* PhaseBox.ShowPhase */
++        uint64_t box = c->x[0];
++        int p = hp_player_for_box(box);
++        if (p >= 0 && g_hp_open[p])
++            hp_set_open(c, (unsigned)p, false);
++        return -1; /* Fall through to sparring_roster_hook & vanilla ShowPhase */
++    }
++
++    case 0x7000E44AA0ULL: { /* CharacterSelectModule.OnControlDown(this, ctrlType, devId, btn) */
++        uint64_t module = c->x[0];
++        g_hp_char_module = module;
++        unsigned p = wg_resolve_player(c, module, (uint32_t)c->x[2]);
++        if (!g_hp_open[p]) return -1;
++        uint32_t btn = (uint32_t)c->x[3];
++        if (btn == 5u || btn == 9u || btn == 13u || btn == 0x12u || btn == 0x13u) { /* Left / L1 / L2 */
++            if (g_hp_mult[p] > 1u) {
++                g_hp_mult[p]--;
++                hp_refresh_ui(c, p);
++                guest_invoke2(c, WG_SFX_FOCUS, 0, 0);
++            }
++            return 1;
++        }
++        if (btn == 4u || btn == 8u || btn == 12u || btn == 0x14u || btn == 0x15u) { /* Right / R1 / R2 */
++            if (g_hp_mult[p] < HP_MAX_MULT) {
++                g_hp_mult[p]++;
++                hp_refresh_ui(c, p);
++                guest_invoke2(c, WG_SFX_FOCUS, 0, 0);
++            }
++            return 1;
++        }
++        if (btn == 6u || btn == 10u || btn == 14u || btn == 7u || btn == 11u || btn == 15u)
++            return 1; /* Consume Up/Down so character cursor stays put */
++        if (btn == 0u || btn == 1u)
++            return 1; /* Cross/Circle handled on button-up */
++        return -1;    /* Triangle and other buttons pass through normally */
++    }
++
++    case 0x7000E44DF0ULL: { /* CharacterSelectModule.OnControlUp(this, ctrlType, devId, btn) */
++        uint64_t module = c->x[0];
++        unsigned p = wg_resolve_player(c, module, (uint32_t)c->x[2]);
++        if (!g_hp_open[p]) return -1;
++        uint32_t btn = (uint32_t)c->x[3];
++        if (btn == 5u || btn == 9u || btn == 13u || btn == 0x12u || btn == 0x13u ||
++            btn == 4u || btn == 8u || btn == 12u || btn == 0x14u || btn == 0x15u ||
++            btn == 6u || btn == 10u || btn == 14u || btn == 7u || btn == 11u || btn == 15u)
++            return 1;
++        if (btn == 0u || btn == 1u) { /* Cross or Circle -> lock HP multiplier & return to Character */
++            uint64_t box = wg_phase_box(module, p);
++            hp_set_open(c, p, false);
++            if (box && !g_hp_in_show_phase) {
++                g_hp_in_show_phase = true;
++                guest_invoke2(c, WG_SHOW_PHASE, box, 2);
++                g_hp_in_show_phase = false;
++            }
++            return 1;
++        }
++        return -1;
++    }
++
++    case 0x7000D44C54ULL: { /* GameUtils.PrepareFight — strictly PvP (CreateFightPVP) branch! */
++        uint64_t fight_list = c->x[20];         /* PvP FightList* */
++        uint64_t p1 = c->x[22];                 /* P1 ModelParameters* from CreateFightPVP */
++        uint64_t enemies = c->x[0];             /* List<ModelParameters>* from GetEnemies */
++        uint64_t p2 = wg_list_item(enemies, 0); /* P2 ModelParameters* */
++        hp_apply_to_model(c, p1, 0);
++        hp_apply_to_model(c, p2, 1);
++        sparring_rounds_apply_pvp(fight_list, p1, p2);
++        return 0;
++    }
++
++    default: return -1;
++    }
++}
+diff --git a/runtime/hle/sparring_roster_hooks.inc b/runtime/hle/sparring_roster_hooks.inc
+index d2c73a3..9a2da0c 100644
+--- a/runtime/hle/sparring_roster_hooks.inc
++++ b/runtime/hle/sparring_roster_hooks.inc
+@@ -1,4 +1,5 @@
+ #include "../constants/hle.h"
++#include "sparring_catalog_data.h"
+ // Extend only the in-memory PvP configuration. Original assets and campaign
+ // equipment remain owned by the game; combat receives native cloned parameters.
+ static const char sparring_shadow[] = SF2C_SPARRING_ROSTER_HOOKS_S_PVP_SHADOW_6B9B;
+@@ -7,20 +8,28 @@ static bool sparring_building_model;
+ static bool sparring_changing_phase;
+ static bool sparring_initializing_table, sparring_selecting_cell;
+ static bool sparring_setting_portrait;
++static bool sparring_moving_loc;
+ static uint64_t sparring_models[SF2C_SPARRING_ROSTER_HOOKS_N_2_D473];
+-static struct {
++typedef struct {
+     uint64_t table, content;
+     uint64_t portraits[SF2C_SPARRING_ROSTER_HOOKS_N_2_D473];
++    unsigned cols, total_rows, visible_rows;
+     unsigned first_row;
+     float press_y;
+     bool pressed, dragged;
+-} sparring_view;
++} SparringTableView;
++static SparringTableView sparring_view;
++static SparringTableView sparring_loc_view;
++static void sparring_weapon_grid_free(Cpu *c);
++static void sparring_hp_free(Cpu *c);
++static void sparring_rounds_free(Cpu *c);
+ 
+ RT_ON_RESET(reset_sparring_roster) {
+     memset(&sparring_view, 0, sizeof sparring_view);
++    memset(&sparring_loc_view, 0, sizeof sparring_loc_view);
+     sparring_building_model = sparring_changing_phase = false;
+     sparring_initializing_table = sparring_selecting_cell = false;
+-    sparring_setting_portrait = false;
++    sparring_setting_portrait = sparring_moving_loc = false;
+     memset(sparring_models, 0, sizeof sparring_models);
+ }
+ 
+@@ -55,104 +64,127 @@ static void sparring_append_xml(Cpu *c, uint64_t parent, const char *xml) {
+ }
+ 
+ static void sparring_extend_roster(Cpu *c, uint64_t document) {
+-    if (!g_settings.enable_shadow_in_sparring && !g_settings.enable_titan_in_sparring) return;
+     uint64_t root = sparring_child(c, document, SF2C_SPARRING_ROSTER_HOOKS_S_PVPSETTINGS_0326);
+     if (!root || sparring_child(c, root, SF2C_SPARRING_ROSTER_HOOKS_S_RECOMPSPARRING_41AB)) return;
+-    uint64_t area = sparring_child(c, root, SF2C_SPARRING_ROSTER_HOOKS_S_CHARACTERAREA_3A80);
+-    uint64_t gui = sparring_child(c, area, SF2C_SPARRING_ROSTER_HOOKS_S_GUI_D6FC);
+-    uint64_t characters = sparring_child(c, area, SF2C_SPARRING_ROSTER_HOOKS_S_CHARACTERS_6931);
+-    uint64_t templates = sparring_child(c, sparring_child(c, root, SF2C_SPARRING_ROSTER_HOOKS_S_WARRIORS_CE58), SF2C_SPARRING_ROSTER_HOOKS_S_TEMPLATES_BD8D);
+-    if (!gui || !characters || !templates) return;
+ 
+-    // The allocation hook below uses the real count, allowing a partial last
+-    // row when only one fighter is enabled. Disabled entries have no object.
+-    guest_invoke4(c, SF2C_SPARRING_ROSTER_HOOKS_N_0X70002E30A0ULL_9A0C, gui, guest_string(c, SF2C_SPARRING_ROSTER_HOOKS_S_HORIZONTALCOUNT_2358), guest_string(c, SF2C_SPARRING_ROSTER_HOOKS_S_11_F326), 0);
+-    guest_invoke4(c, SF2C_SPARRING_ROSTER_HOOKS_N_0X70002E30A0ULL_9A0C, gui, guest_string(c, SF2C_SPARRING_ROSTER_HOOKS_S_VERTICALCOUNT_7042), guest_string(c, SF2C_SPARRING_ROSTER_HOOKS_S_4_2BF1), 0);
+-    if (g_settings.enable_titan_in_sparring) sparring_append_xml(c, characters,
+-        SF2C_SPARRING_ROSTER_HOOKS_S_CHAR_NAME_BOSS_TITAN_TEMPLAT_0777
+-        SF2C_SPARRING_ROSTER_HOOKS_S_BIGPORTRAIT_BOSS_TITAN_DEFAU_FE25);
+-    if (g_settings.enable_shadow_in_sparring) sparring_append_xml(c, characters,
+-        SF2C_SPARRING_ROSTER_HOOKS_S_CHAR_NAME_NAME_SHADOW_TEMPLA_794E
+-        SF2C_SPARRING_ROSTER_HOOKS_S_BIGPORTRAIT_AVATAR_HUMAN_DEF_885B);
+-    if (g_settings.enable_shadow_in_sparring) sparring_append_xml(c, templates,
+-        SF2C_SPARRING_ROSTER_HOOKS_S_TEMPLATE_NAME_PVP_SHADOW_TEM_B560);
+-    // Sparring stays first to two wins. Combine the best campaign values into
+-    // one fixed loadout for EVERY round; do not advance Titan's campaign phases.
+-    // Effect                       Campaign phases 1 / 2 / 3       Sparring
+-    // Sword lifesteal chance        .30 / .25 / .22                  .30
+-    // Harpoon lifesteal chance      .20 / absent / .22               .22
+-    // Enfeeble magic chance         .50 / absent / absent            .50
+-    // Weakness magic chance         absent / .50 / .20               .50
+-    // Head-hit magic recharge       absent / .70 / absent            .70
+-    // Regeneration ChanceFactor     absent / absent / 1.375          1.375
+-    // Shield cooldown, 60 Hz ticks  absent / 420 / 180                180
+-    // Enlightenment chance/health   .15/.15 / .10/.10 / .05/.10       .15/.15
+-    // Ricochet chance               .50 / .50 / .50                  .50
+-    // Enchantment resistance        100 / 100 / 100                  100
+-    // Aspects: sword/regeneration 1900, harpoon/magic/helmet 1920.
+-    // Keep the native shield automatic. Campaign has no active Titan boss
+-    // power, so BossAbilityAlias stays empty and Super is not a fake action.
+-    if (g_settings.enable_titan_in_sparring) sparring_append_xml(c, templates,
+-        SF2C_SPARRING_ROSTER_HOOKS_S_TEMPLATE_NAME_PVP_TITAN_TEMP_9AF8
+-        SF2C_SPARRING_ROSTER_HOOKS_S_ENCHANTMENTRESISTANCE_100_MA_FC20
+-        SF2C_SPARRING_ROSTER_HOOKS_S_ITEMS_ITEM_NAME_WEAPON_TITAN_3F5A
+-        SF2C_SPARRING_ROSTER_HOOKS_S_ITEM_NAME_HEAD_TITAN_ITEM_NA_AFE9
+-        SF2C_SPARRING_ROSTER_HOOKS_S_PERKS_PERK_NAME_PERK_TITAN_P_E418
+-        SF2C_SPARRING_ROSTER_HOOKS_S_PERK_NAME_PERK_TITANS_SHIELD_3F27
+-        SF2C_SPARRING_ROSTER_HOOKS_S_PERK_NAME_PERK_ITEM_SPECIAL__57C6
+-        SF2C_SPARRING_ROSTER_HOOKS_S_PERK_NAME_PERK_ITEM_SPECIAL__A986
+-        SF2C_SPARRING_ROSTER_HOOKS_S_PERK_NAME_PERK_ITEM_SPECIAL__BDA4
+-        SF2C_SPARRING_ROSTER_HOOKS_S_PERK_NAME_PERK_ITEM_SPECIAL__CB7C
+-        SF2C_SPARRING_ROSTER_HOOKS_S_PERK_NAME_PERK_ITEM_SPECIAL__ED11
+-        SF2C_SPARRING_ROSTER_HOOKS_S_PERK_NAME_PERK_ITEM_SPECIAL__6D1B
+-        SF2C_SPARRING_ROSTER_HOOKS_S_PERK_NAME_PERK_ENLIGHTENMENT_F54E
+-        SF2C_SPARRING_ROSTER_HOOKS_S_PERK_NAME_PERK_RICOCHET_SET__3D9A
+-        SF2C_SPARRING_ROSTER_HOOKS_S_PERKS_TEMPLATE_3869);
++    /* 1. Existing roster extension (Shadow barehanded + Titan), NO extra campaign bosses */
++    if (g_settings.enable_shadow_in_sparring || g_settings.enable_titan_in_sparring) {
++        uint64_t area = sparring_child(c, root, SF2C_SPARRING_ROSTER_HOOKS_S_CHARACTERAREA_3A80);
++        uint64_t gui = sparring_child(c, area, SF2C_SPARRING_ROSTER_HOOKS_S_GUI_D6FC);
++        uint64_t characters = sparring_child(c, area, SF2C_SPARRING_ROSTER_HOOKS_S_CHARACTERS_6931);
++        uint64_t templates = sparring_child(c, sparring_child(c, root, SF2C_SPARRING_ROSTER_HOOKS_S_WARRIORS_CE58), SF2C_SPARRING_ROSTER_HOOKS_S_TEMPLATES_BD8D);
++        if (gui && characters && templates) {
++            guest_invoke4(c, SF2C_SPARRING_ROSTER_HOOKS_N_0X70002E30A0ULL_9A0C, gui, guest_string(c, SF2C_SPARRING_ROSTER_HOOKS_S_HORIZONTALCOUNT_2358), guest_string(c, SF2C_SPARRING_ROSTER_HOOKS_S_11_F326), 0);
++            guest_invoke4(c, SF2C_SPARRING_ROSTER_HOOKS_N_0X70002E30A0ULL_9A0C, gui, guest_string(c, SF2C_SPARRING_ROSTER_HOOKS_S_VERTICALCOUNT_7042), guest_string(c, SF2C_SPARRING_ROSTER_HOOKS_S_4_2BF1), 0);
++            if (g_settings.enable_titan_in_sparring) sparring_append_xml(c, characters,
++                SF2C_SPARRING_ROSTER_HOOKS_S_CHAR_NAME_BOSS_TITAN_TEMPLAT_0777
++                SF2C_SPARRING_ROSTER_HOOKS_S_BIGPORTRAIT_BOSS_TITAN_DEFAU_FE25);
++            if (g_settings.enable_shadow_in_sparring) sparring_append_xml(c, characters,
++                SF2C_SPARRING_ROSTER_HOOKS_S_CHAR_NAME_NAME_SHADOW_TEMPLA_794E
++                SF2C_SPARRING_ROSTER_HOOKS_S_BIGPORTRAIT_AVATAR_HUMAN_DEF_885B);
++            /* Shadow fights strictly barehanded (Fists) with balanced PvP DamageMod & FistsDamageMod="3" matching vanilla fighters. */
++            if (g_settings.enable_shadow_in_sparring) sparring_append_xml(c, templates,
++                "<Template Name=\"Pvp_Shadow\" Template=\"Pvp_Default\" FirstName=\"NAME_SHADOW\" "
++                "Avatar=\"avatar_human\" DamageMod=\"0.65\" FistsDamageMod=\"3\"/>");
++            if (g_settings.enable_titan_in_sparring) sparring_append_xml(c, templates,
++                SF2C_SPARRING_ROSTER_HOOKS_S_TEMPLATE_NAME_PVP_TITAN_TEMP_9AF8
++                SF2C_SPARRING_ROSTER_HOOKS_S_ENCHANTMENTRESISTANCE_100_MA_FC20
++                SF2C_SPARRING_ROSTER_HOOKS_S_ITEMS_ITEM_NAME_WEAPON_TITAN_3F5A
++                SF2C_SPARRING_ROSTER_HOOKS_S_ITEM_NAME_HEAD_TITAN_ITEM_NA_AFE9
++                SF2C_SPARRING_ROSTER_HOOKS_S_PERKS_PERK_NAME_PERK_TITAN_P_E418
++                SF2C_SPARRING_ROSTER_HOOKS_S_PERK_NAME_PERK_TITANS_SHIELD_3F27
++                SF2C_SPARRING_ROSTER_HOOKS_S_PERK_NAME_PERK_ITEM_SPECIAL__57C6
++                SF2C_SPARRING_ROSTER_HOOKS_S_PERK_NAME_PERK_ITEM_SPECIAL__A986
++                SF2C_SPARRING_ROSTER_HOOKS_S_PERK_NAME_PERK_ITEM_SPECIAL__BDA4
++                SF2C_SPARRING_ROSTER_HOOKS_S_PERK_NAME_PERK_ITEM_SPECIAL__CB7C
++                SF2C_SPARRING_ROSTER_HOOKS_S_PERK_NAME_PERK_ITEM_SPECIAL__ED11
++                SF2C_SPARRING_ROSTER_HOOKS_S_PERK_NAME_PERK_ITEM_SPECIAL__6D1B
++                SF2C_SPARRING_ROSTER_HOOKS_S_PERK_NAME_PERK_ENLIGHTENMENT_F54E
++                SF2C_SPARRING_ROSTER_HOOKS_S_PERK_NAME_PERK_RICOCHET_SET__3D9A
++                SF2C_SPARRING_ROSTER_HOOKS_S_PERKS_TEMPLATE_3869);
++        }
++    }
++
++    /* 2. Inject all 66 missing playable weapons with verified PvP-balanced enchantments (total 106 with WEAPON_RANDOM) */
++    uint64_t weapons = sparring_child(c, root, "Weapons");
++    if (weapons) {
++        char xml[320];
++        for (unsigned i = 0; i < SPARRING_EXTRA_WEAPON_COUNT; ++i) {
++            const SparringExtraWeapon *w = &k_sparring_extra_weapons[i];
++            const SparringPerkTuning *pt = &k_sparring_perk_tuning[w->perk_id];
++            if (pt->perk_name) {
++                snprintf(xml, sizeof xml,
++                         "<Item Name=\"%s\"><Enchantments><Perk Name=\"%s\"><Set %s/></Perk></Enchantments></Item>",
++                         w->name, pt->perk_name, pt->set_attrs);
++            } else {
++                snprintf(xml, sizeof xml, "<Item Name=\"%s\"/>", w->name);
++            }
++            sparring_append_xml(c, weapons, xml);
++        }
++    }
++
++    /* 3. Inject 22 clean campaign arenas (42 total: 5x9 scrollable grid, excluding dojo & fuji) */
++    uint64_t loc_area = sparring_child(c, root, "LocationArea");
++    uint64_t loc_gui = sparring_child(c, loc_area, SF2C_SPARRING_ROSTER_HOOKS_S_GUI_D6FC);
++    uint64_t loc_chars = sparring_child(c, loc_area, "Locations");
++    uint64_t loc_defs = sparring_child(c, root, "Locations");
++    if (loc_gui && loc_chars && loc_defs) {
++        guest_invoke4(c, SF2C_SPARRING_ROSTER_HOOKS_N_0X70002E30A0ULL_9A0C, loc_gui,
++                      guest_string(c, SF2C_SPARRING_ROSTER_HOOKS_S_VERTICALCOUNT_7042),
++                      guest_string(c, "9"), 0);
++        char xml[256];
++        for (unsigned i = 0; i < SPARRING_EXTRA_ARENA_COUNT; ++i) {
++            const SparringExtraArena *a = &k_sparring_extra_arenas[i];
++            snprintf(xml, sizeof xml,
++                     "<Char Name=\"%s\" Template=\"%s\" PreviewImage=\"%s\"/>",
++                     a->loc_key, a->id, a->id);
++            sparring_append_xml(c, loc_chars, xml);
++            snprintf(xml, sizeof xml,
++                     "<Location Name=\"%s\" Music=\"%s\"/>",
++                     a->id, a->music);
++            sparring_append_xml(c, loc_defs, xml);
++        }
++    }
++
+     sparring_append_xml(c, root, SF2C_SPARRING_ROSTER_HOOKS_S_RECOMPSPARRING_FE50);
+-    LOG(SF2C_SPARRING_ROSTER_HOOKS_S_SPARRING_ROSTER_SHADOW_U_TIT_F4D7, g_settings.enable_shadow_in_sparring, g_settings.enable_titan_in_sparring);
++    LOG("[sparring] extended PvP: Shadow(Fists)=%u Titan=%u +66 balanced weapons +22 campaign arenas\n",
++        g_settings.enable_shadow_in_sparring, g_settings.enable_titan_in_sparring);
+ }
+ 
+ static uint64_t sparring_loadout_weapon(Cpu *c, uint64_t name) {
+-    if (sparring_named(name, sparring_shadow)) {
+-        uint64_t campaign = guest_invoke2(c, SF2C_SPARRING_ROSTER_HOOKS_N_0X7000D17E80ULL_FFFD, 0, 0);
+-        return campaign ? LD64(campaign + SF2C_SPARRING_ROSTER_HOOKS_N_0XA8_D409) : 0;
+-    }
+-    if (sparring_named(name, sparring_titan)) {
+-        uint64_t list = guest_invoke2(c, SF2C_SPARRING_ROSTER_HOOKS_N_0X7000CF9830ULL_7401, 0, 0);
+-        uint64_t entry = guest_invoke2(c, SF2C_SPARRING_ROSTER_HOOKS_N_0X7000D22680ULL_F1A3, list, guest_string(c, sparring_titan));
+-        uint64_t model = entry ? LD64(entry + SF2C_SPARRING_ROSTER_HOOKS_N_0X10_BF9C) : 0;
+-        return model ? LD64(model + SF2C_SPARRING_ROSTER_HOOKS_N_0XA8_D409) : 0;
+-    }
+-    return 0;
++    const char *tpl = NULL;
++    if (sparring_named(name, sparring_shadow)) tpl = sparring_shadow;
++    else if (sparring_named(name, sparring_titan)) tpl = sparring_titan;
++    if (!tpl) return 0;
++    uint64_t list = guest_invoke2(c, SF2C_SPARRING_ROSTER_HOOKS_N_0X7000CF9830ULL_7401, 0, 0);
++    uint64_t entry = guest_invoke2(c, SF2C_SPARRING_ROSTER_HOOKS_N_0X7000D22680ULL_F1A3, list, guest_string(c, tpl));
++    uint64_t model = entry ? LD64(entry + SF2C_SPARRING_ROSTER_HOOKS_N_0X10_BF9C) : 0;
++    return model ? LD64(model + SF2C_SPARRING_ROSTER_HOOKS_N_0XA8_D409) : 0;
+ }
+ 
+ static void sparring_shadow_equipment(Cpu *c, uint64_t model) {
+-    uint64_t campaign = guest_invoke2(c, SF2C_SPARRING_ROSTER_HOOKS_N_0X7000D17E80ULL_FFFD, 0, 0);
+-    if (!campaign) return; // Pvp_Default already has the unequipped starter body/fists.
+-    uint64_t copy = guest_invoke2(c, SF2C_SPARRING_ROSTER_HOOKS_N_0X7000EA31D0ULL_F85F, campaign, 0);
+-    if (!copy) return;
+-    // The native clone owns its lists. Take only equipment, keeping PvP's
+-    // attributes, level, health and controls independent of campaign progress.
+-    ST64(model + SF2C_SPARRING_ROSTER_HOOKS_N_0X38_AE4F, guest_invoke2(c, SF2C_SPARRING_ROSTER_HOOKS_N_0X7000E9DA70ULL_68D6, copy, 0));
+-    for (unsigned offset = SF2C_SPARRING_ROSTER_HOOKS_N_0XA0_3862; offset <= SF2C_SPARRING_ROSTER_HOOKS_N_0XC8_62CB; offset += SF2C_SPARRING_ROSTER_HOOKS_N_8_2C62)
+-        ST64(model + offset, LD64(copy + offset));
+-    guest_invoke2(c, SF2C_SPARRING_ROSTER_HOOKS_N_0X7000E9E580ULL_EB5F, model, 0);
+-    guest_invoke2(c, SF2C_SPARRING_ROSTER_HOOKS_N_0X7000E9ECD0ULL_089B, model, 0);
+-    guest_invoke2(c, SF2C_SPARRING_ROSTER_HOOKS_N_0X7000E9F7D0ULL_532D, model, 0);
+-    char weapon[SF2C_SPARRING_ROSTER_HOOKS_N_96_7B1A] = SF2C_SPARRING_ROSTER_HOOKS_S_FISTS_4F71;
+-    uint64_t item = LD64(model + SF2C_SPARRING_ROSTER_HOOKS_N_0XA8_D409);
+-    if (item) dev_read_string(LD64(item + SF2C_SPARRING_ROSTER_HOOKS_N_0X10_BF9C), weapon, sizeof weapon);
+-    LOG(SF2C_SPARRING_ROSTER_HOOKS_S_SPARRING_SHADOW_USES_CAMPAIG_C146, weapon);
++    (void)c; (void)model;
++    /* Pvp_Shadow keeps Pvp_Default's barehanded starter Fists/Body/Head with balanced DamageMod=0.65 & FistsDamageMod=3. */
++    LOG("[sparring] Shadow fights barehanded (Fists)\n");
++}
++
++static SparringTableView *sparring_view_for(uint64_t table) {
++    if (!table) return NULL;
++    if (table == sparring_view.table) return &sparring_view;
++    if (table == sparring_loc_view.table) return &sparring_loc_view;
++    return NULL;
+ }
+ 
+-static void sparring_scroll_row(Cpu *c, unsigned first) {
+-    uint64_t table = sparring_view.table;
+-    if (!table || first == sparring_view.first_row) return;
+-    sparring_view.first_row = first;
++static void sparring_scroll_row_view(Cpu *c, SparringTableView *v, unsigned first) {
++    if (!v || !v->table) return;
++    unsigned max_first = v->total_rows > v->visible_rows ? v->total_rows - v->visible_rows : 0;
++    if (first > max_first) first = max_first;
++    if (first == v->first_row) return;
++    v->first_row = first;
+     float height;
+-    uint32_t bits = LD32(table + SF2C_SPARRING_ROSTER_HOOKS_N_0X4C_C1BA);
++    uint32_t bits = LD32(v->table + SF2C_SPARRING_ROSTER_HOOKS_N_0X4C_C1BA);
+     memcpy(&height, &bits, sizeof height);
+-    guest_set_vec2(c, SF2C_SPARRING_ROSTER_HOOKS_N_0X700123A550ULL_8625, sparring_view.content, 0, first * height);
++    guest_set_vec2(c, SF2C_SPARRING_ROSTER_HOOKS_N_0X700123A550ULL_8625, v->content, 0, first * height);
+ }
+ 
+ static void sparring_attach_roster(Cpu *c, uint64_t table, uint64_t content) {
+@@ -201,42 +233,80 @@ static uint64_t sparring_scroll_content(Cpu *c, uint64_t table) {
+     return content;
+ }
+ 
+-static void sparring_scroll_to_player(Cpu *c, unsigned player) {
+-    uint64_t table = sparring_view.table;
+-    uint64_t selector = table && player < SF2C_SPARRING_ROSTER_HOOKS_N_2_D473 ? LD64(table + SF2C_SPARRING_ROSTER_HOOKS_N_0X18_D47C + player * SF2C_SPARRING_ROSTER_HOOKS_N_8_2C62) : 0;
++static void sparring_scroll_to_player_view(Cpu *c, SparringTableView *v, unsigned player) {
++    if (!v || !v->table || !v->visible_rows) return;
++    uint64_t selector = player < SF2C_SPARRING_ROSTER_HOOKS_N_2_D473 ? LD64(v->table + SF2C_SPARRING_ROSTER_HOOKS_N_0X18_D47C + player * SF2C_SPARRING_ROSTER_HOOKS_N_8_2C62) : 0;
+     if (!selector) return;
+-    unsigned row = LD32(selector + SF2C_SPARRING_ROSTER_HOOKS_N_0X3C_4150), first = sparring_view.first_row;
++    unsigned row = LD32(selector + SF2C_SPARRING_ROSTER_HOOKS_N_0X3C_4150), first = v->first_row;
+     if (row < first) first = row;
+-    else if (row >= first + SF2C_SPARRING_ROSTER_HOOKS_N_3_4E07) first = row - SF2C_SPARRING_ROSTER_HOOKS_N_2_D473;
+-    sparring_scroll_row(c, first);
++    else if (row >= first + v->visible_rows) first = row - (v->visible_rows - 1u);
++    sparring_scroll_row_view(c, v, first);
+ }
+ 
+ static bool sparring_roster_scroll_input(Cpu *c, uint64_t table, const MenuMouse *mouse, bool inside) {
+-    if (!table || table != sparring_view.table) return false;
++    SparringTableView *v = sparring_view_for(table);
++    if (!v) return false;
++    unsigned max_first = v->total_rows > v->visible_rows ? v->total_rows - v->visible_rows : 0;
+     if (inside && mouse->scroll_y) {
+-        sparring_scroll_row(c, mouse->scroll_y < 0 ? 1 : 0);
++        int next = (int)v->first_row + (mouse->scroll_y < 0 ? 1 : -1);
++        if (next < 0) next = 0;
++        if ((unsigned)next > max_first) next = (int)max_first;
++        sparring_scroll_row_view(c, v, (unsigned)next);
+         return true;
+     }
+     if (mouse->pressed & 1) {
+-        sparring_view.pressed = inside;
+-        sparring_view.dragged = false;
+-        sparring_view.press_y = mouse->y;
++        v->pressed = inside;
++        v->dragged = false;
++        v->press_y = mouse->y;
+     }
+-    if (sparring_view.pressed && (mouse->held & 1) && fabsf(mouse->y - sparring_view.press_y) > SF2C_SPARRING_ROSTER_HOOKS_N_24_C235) {
++    if (v->pressed && (mouse->held & 1) && fabsf(mouse->y - v->press_y) > SF2C_SPARRING_ROSTER_HOOKS_N_24_C235) {
+         // Unity mouse/touch coordinates increase upward. A swipe up reveals
+         // the later row. Consume the release so swiping cannot confirm a fighter.
+-        sparring_scroll_row(c, mouse->y > sparring_view.press_y ? 1 : 0);
+-        sparring_view.dragged = true;
++        int next = (int)v->first_row + (mouse->y > v->press_y ? 1 : -1);
++        if (next < 0) next = 0;
++        if ((unsigned)next > max_first) next = (int)max_first;
++        sparring_scroll_row_view(c, v, (unsigned)next);
++        v->press_y = mouse->y;
++        v->dragged = true;
+     }
+-    bool consumed = sparring_view.dragged;
+-    if (mouse->released & 1) sparring_view.pressed = sparring_view.dragged = false;
++    bool consumed = v->dragged;
++    if (mouse->released & 1) v->pressed = v->dragged = false;
+     return consumed;
+ }
+ 
+ static bool sparring_roster_cell_visible(uint64_t table, unsigned index) {
+-    if (table != sparring_view.table) return true;
+-    unsigned row = index / SF2C_SPARRING_ROSTER_HOOKS_N_11_4FC8;
+-    return row >= sparring_view.first_row && row < sparring_view.first_row + SF2C_SPARRING_ROSTER_HOOKS_N_3_4E07;
++    SparringTableView *v = sparring_view_for(table);
++    if (!v || !v->cols || !v->visible_rows) return true;
++    unsigned row = index / v->cols;
++    return row >= v->first_row && row < v->first_row + v->visible_rows;
++}
++
++static const char *sparring_arena_fr_override(uint64_t loc_key_str) {
++    if (!loc_key_str) return NULL;
++    char key[64];
++    if (!dev_read_string(loc_key_str, key, sizeof key)) return NULL;
++    for (unsigned i = 0; i < SPARRING_EXTRA_ARENA_COUNT; ++i) {
++        if (!strcmp(key, k_sparring_extra_arenas[i].loc_key))
++            return k_sparring_extra_arenas[i].fr_label;
++    }
++    return NULL;
++}
++
++static void sparring_clamp_partial_row(Cpu *c, uint64_t table, uint64_t items, unsigned player, unsigned columns, unsigned rows) {
++    unsigned count = items ? (unsigned)LD32(items + SF2C_SPARRING_ROSTER_HOOKS_N_0X18_D47C) : 0;
++    if (!table || player > 1 || !columns || !rows || !count || count == columns * rows) return;
++    uint64_t selector = LD64(table + SF2C_SPARRING_ROSTER_HOOKS_N_0X18_D47C + player * SF2C_SPARRING_ROSTER_HOOKS_N_8_2C62);
++    if (!selector) return;
++    int old_x = LD32(selector + SF2C_SPARRING_ROSTER_HOOKS_N_0X38_AE4F), old_y = LD32(selector + SF2C_SPARRING_ROSTER_HOOKS_N_0X3C_4150);
++    int x = (old_x + (int32_t)c->x[SF2C_SPARRING_ROSTER_HOOKS_N_2_D473]) % (int)columns;
++    int y = (old_y + (int32_t)c->x[SF2C_SPARRING_ROSTER_HOOKS_N_3_4E07]) % (int)rows;
++    if (x < 0) x += (int)columns;
++    if (y < 0) y += (int)rows;
++    if ((unsigned)(y * (int)columns + x) >= count) {
++        x = c->x[SF2C_SPARRING_ROSTER_HOOKS_N_3_4E07] || (int32_t)c->x[SF2C_SPARRING_ROSTER_HOOKS_N_2_D473] < 0 ? (int)((count - 1u) % columns) : 0;
++        c->x[SF2C_SPARRING_ROSTER_HOOKS_N_2_D473] = (uint32_t)(x - old_x);
++        c->x[SF2C_SPARRING_ROSTER_HOOKS_N_3_4E07] = (uint32_t)(y - old_y);
++    }
+ }
+ 
+ static void sparring_prevent_throws(Cpu *c, uint64_t model) {
+@@ -343,21 +413,36 @@ static int sparring_roster_hook(Cpu *c, uint64_t site) {
+     case SF2C_SPARRING_ROSTER_HOOKS_N_0X7000FC8690ULL_2B7B: // ParseCharacterNode: allocate actual entries, not h*v.
+         c->x[SF2C_SPARRING_ROSTER_HOOKS_N_22_785F] = SF2C_SPARRING_ROSTER_HOOKS_N_33_C6F3 + g_settings.enable_shadow_in_sparring + g_settings.enable_titan_in_sparring;
+         return 0;
+-    case SF2C_SPARRING_ROSTER_HOOKS_N_0X7000D93FD0ULL_95C0: { // Preserve the authored 11x3 cell size; navigate four rows.
+-        if (sparring_initializing_table || c->x[1] != SF2C_SPARRING_ROSTER_HOOKS_N_11_4FC8 || c->x[SF2C_SPARRING_ROSTER_HOOKS_N_2_D473] != SF2C_SPARRING_ROSTER_HOOKS_N_4_4B22) return 0;
++    case 0x7000FC8A70ULL: // ParseLocationNode: allocate exact 42 arenas (not 5*9=45 with 3 NULLs).
++        c->x[SF2C_SPARRING_ROSTER_HOOKS_N_22_785F] = SPARRING_TOTAL_ARENA_COUNT;
++        return 0;
++    case SF2C_SPARRING_ROSTER_HOOKS_N_0X7000D93FD0ULL_95C0: { // Preserve authored cell size; scroll 11x4 characters (3 visible) or 5x9 arenas (4 visible).
++        if (sparring_initializing_table) return 0;
++        bool is_char = (c->x[1] == SF2C_SPARRING_ROSTER_HOOKS_N_11_4FC8 && c->x[SF2C_SPARRING_ROSTER_HOOKS_N_2_D473] == SF2C_SPARRING_ROSTER_HOOKS_N_4_4B22);
++        bool is_loc  = (c->x[1] == 5ULL && c->x[SF2C_SPARRING_ROSTER_HOOKS_N_2_D473] == 9ULL);
++        if (!is_char && !is_loc) return 0;
+         uint64_t table = c->x[0];
++        unsigned cols = is_char ? 11u : 5u;
++        unsigned total_rows = is_char ? 4u : 9u;
++        unsigned vis_rows = is_char ? 3u : 4u;
+         sparring_initializing_table = true;
+-        guest_invoke4(c, site, table, SF2C_SPARRING_ROSTER_HOOKS_N_11_4FC8, SF2C_SPARRING_ROSTER_HOOKS_N_3_4E07, c->x[SF2C_SPARRING_ROSTER_HOOKS_N_3_4E07]);
++        guest_invoke4(c, site, table, cols, vis_rows, c->x[SF2C_SPARRING_ROSTER_HOOKS_N_3_4E07]);
+         sparring_initializing_table = false;
+-        ST32(table + SF2C_SPARRING_ROSTER_HOOKS_N_0X40_1AF3, SF2C_SPARRING_ROSTER_HOOKS_N_4_4B22);
++        ST32(table + SF2C_SPARRING_ROSTER_HOOKS_N_0X40_1AF3, total_rows);
++        SparringTableView *v = is_char ? &sparring_view : &sparring_loc_view;
+         uint64_t portraits[SF2C_SPARRING_ROSTER_HOOKS_N_2_D473] = {0};
+-        if (!sparring_view.table || sparring_view.table == table) memcpy(portraits, sparring_view.portraits, sizeof portraits);
+-        else sparring_release_portraits(c);
+-        memset(&sparring_view, 0, sizeof sparring_view);
+-        memcpy(sparring_view.portraits, portraits, sizeof portraits);
+-        sparring_view.table = table;
+-        sparring_view.content = sparring_scroll_content(c, table);
+-        guest_set_vec2(c, SF2C_SPARRING_ROSTER_HOOKS_N_0X700123A550ULL_8625, sparring_view.content, 0, 0);
++        if (is_char) {
++            if (!v->table || v->table == table) memcpy(portraits, v->portraits, sizeof portraits);
++            else sparring_release_portraits(c);
++        }
++        memset(v, 0, sizeof *v);
++        if (is_char) memcpy(v->portraits, portraits, sizeof portraits);
++        v->table = table;
++        v->cols = cols;
++        v->total_rows = total_rows;
++        v->visible_rows = vis_rows;
++        v->content = sparring_scroll_content(c, table);
++        guest_set_vec2(c, SF2C_SPARRING_ROSTER_HOOKS_N_0X700123A550ULL_8625, v->content, 0, 0);
+         uint64_t mask_type = guest_invoke2(c, SF2C_SPARRING_ROSTER_HOOKS_N_0X70008EA5C0ULL_2C81, 0,
+             guest_string(c, SF2C_SPARRING_ROSTER_HOOKS_S_UNITYENGINE_UI_RECTMASK2D_UN_DADD));
+         uint64_t go = guest_invoke2(c, SF2C_SPARRING_ROSTER_HOOKS_N_0X700121E720ULL_0F0E, table, 0);
+@@ -366,39 +451,66 @@ static int sparring_roster_hook(Cpu *c, uint64_t site) {
+         return 1;
+     }
+     case SF2C_SPARRING_ROSTER_HOOKS_N_0X7000D94310ULL_2F01: { // Selection moves the viewport, without changing cell proportions.
+-        if (sparring_selecting_cell || c->x[0] != sparring_view.table) return 0;
++        SparringTableView *v = sparring_view_for(c->x[0]);
++        if (sparring_selecting_cell || !v) return 0;
+         unsigned player = c->x[1];
+         sparring_selecting_cell = true;
+         Cpu saved = *c;
+         guest_call(c, site);
+         *c = saved;
+         sparring_selecting_cell = false;
+-        sparring_scroll_to_player(c, player);
++        sparring_scroll_to_player_view(c, v, player);
+         return 1;
+     }
+-    case SF2C_SPARRING_ROSTER_HOOKS_N_0X7000E43DA0ULL_93F4: { // Keep controller navigation inside a partial final row.
++    case SF2C_SPARRING_ROSTER_HOOKS_N_0X7000E43DA0ULL_93F4: { // Keep controller navigation inside a partial final row (characters).
+         uint64_t module = c->x[0], table = LD64(module + SF2C_SPARRING_ROSTER_HOOKS_N_0X20_A766), items = LD64(module + SF2C_SPARRING_ROSTER_HOOKS_N_0X98_14A1);
+-        unsigned player = c->x[1], columns = LD32(module + SF2C_SPARRING_ROSTER_HOOKS_N_0X5C_F9CC), rows = LD32(module + SF2C_SPARRING_ROSTER_HOOKS_N_0X60_3D6E);
+-        unsigned count = items ? LD64(items + SF2C_SPARRING_ROSTER_HOOKS_N_0X18_D47C) : 0;
+-        if (!table || player > 1 || !columns || !rows || !count || count == columns * rows) return -1;
+-        uint64_t selector = LD64(table + SF2C_SPARRING_ROSTER_HOOKS_N_0X18_D47C + player * SF2C_SPARRING_ROSTER_HOOKS_N_8_2C62);
+-        if (!selector) return -1;
+-        int old_x = LD32(selector + SF2C_SPARRING_ROSTER_HOOKS_N_0X38_AE4F), old_y = LD32(selector + SF2C_SPARRING_ROSTER_HOOKS_N_0X3C_4150);
+-        int x = (old_x + (int32_t)c->x[SF2C_SPARRING_ROSTER_HOOKS_N_2_D473]) % (int)columns;
+-        int y = (old_y + (int32_t)c->x[SF2C_SPARRING_ROSTER_HOOKS_N_3_4E07]) % (int)rows;
+-        if (x < 0) x += columns;
+-        if (y < 0) y += rows;
+-        if ((unsigned)(y * columns + x) >= count) {
+-            x = c->x[SF2C_SPARRING_ROSTER_HOOKS_N_3_4E07] || (int32_t)c->x[SF2C_SPARRING_ROSTER_HOOKS_N_2_D473] < 0 ? (count - 1) % columns : 0;
+-            c->x[SF2C_SPARRING_ROSTER_HOOKS_N_2_D473] = (uint32_t)(x - old_x);
+-            c->x[SF2C_SPARRING_ROSTER_HOOKS_N_3_4E07] = (uint32_t)(y - old_y);
+-        }
++        sparring_clamp_partial_row(c, table, items, (unsigned)c->x[1], LD32(module + SF2C_SPARRING_ROSTER_HOOKS_N_0X5C_F9CC), LD32(module + SF2C_SPARRING_ROSTER_HOOKS_N_0X60_3D6E));
+         return -1; // LAN still needs to observe and synchronize the menu action.
+     }
+-    case SF2C_SPARRING_ROSTER_HOOKS_N_0X7000D985B0ULL_BCB0:
+-        sparring_release_portraits(c);
+-        memset(&sparring_view, 0, sizeof sparring_view);
++    case 0x7000E46120ULL: { // LocationSelectModule.MoveSelection: clamp partial last row (42 in 5x9) + apply French display name.
++        if (sparring_moving_loc) return 0;
++        uint64_t module = c->x[0], table = LD64(module + 0x20ULL), items = LD64(module + 0x90ULL);
++        unsigned player = (unsigned)c->x[1];
++        sparring_clamp_partial_row(c, table, items, player, LD32(module + 0x5CULL), LD32(module + 0x60ULL));
++        sparring_moving_loc = true;
++        Cpu saved = *c;
++        guest_call(c, site);
++        *c = saved;
++        sparring_moving_loc = false;
++        if (table && items && player <= 1) {
++            uint64_t idx = guest_invoke4(c, 0x7000D942E0ULL, table, player, 0, 0);
++            unsigned count = LD32(items + 0x18ULL);
++            uint64_t label = LD64(module + (player == 0 ? 0x80ULL : 0x88ULL));
++            if (label && idx < count) {
++                uint64_t loc = LD64(items + 0x20ULL + idx * 8ULL);
++                uint64_t key_str = loc ? LD64(loc + 0x10ULL) : 0;
++                const char *fr_ov = sparring_arena_fr_override(key_str);
++                if (fr_ov) {
++                    guest_invoke2(c, 0x7000E73B90ULL, label, 1); /* Untranslated raw French label */
++                    guest_invoke2(c, 0x7000E71230ULL, label, guest_string(c, fr_ov));
++                } else if (key_str) {
++                    guest_invoke2(c, 0x7000E73B90ULL, label, 0); /* Native fra.xml localization */
++                    guest_invoke2(c, 0x7000E71230ULL, label, key_str);
++                }
++            }
++        }
++        return 1;
++    }
++    case SF2C_SPARRING_ROSTER_HOOKS_N_0X7000D985B0ULL_BCB0: {
++        uint64_t mod = c->x[0];
++        uint64_t table = mod ? LD64(mod + SF2C_SPARRING_ROSTER_HOOKS_N_0X20_A766) : 0;
++        if (!table || table == sparring_view.table) {
++            sparring_release_portraits(c);
++            memset(&sparring_view, 0, sizeof sparring_view);
++            sparring_weapon_grid_free(c);
++            sparring_hp_free(c);
++        }
++        if (!table || table == sparring_loc_view.table) {
++            memset(&sparring_loc_view, 0, sizeof sparring_loc_view);
++            sparring_rounds_free(c);
++        }
+         return -1;
++    }
+     case SF2C_SPARRING_ROSTER_HOOKS_N_0X7000D979E0ULL_E905: { // Fit complete circular artwork inside rectangular roster cells.
+         if (sparring_setting_portrait) return 0;
+         unsigned fighter;
+@@ -479,6 +591,26 @@ static int sparring_roster_hook(Cpu *c, uint64_t site) {
+             guest_invoke2(c, SF2C_SPARRING_ROSTER_HOOKS_N_0X700121E720ULL_0F0E, panel, 0), 0);
+         return 1;
+     }
++    case 0x7000E46330ULL: { /* LocationSelectModule.GetRandomItem: uniform over ALL 41 real arenas (19 vanilla + 22 campaign), never rolling "random". */
++        uint64_t mod = c->x[0];
++        uint64_t arr = mod ? LD64(mod + 0x90ULL) : 0; /* PvpLocation[] _itemList */
++        uint32_t len = arr ? LD32(arr + 0x18ULL) : 0;
++        if (!len) return 0;
++        uint64_t valid[64];
++        uint32_t nvalid = 0;
++        for (uint32_t i = 0; i < len && nvalid < 64u; ++i) {
++            uint64_t loc = LD64(arr + 0x20ULL + (uint64_t)i * 8ULL);
++            uint64_t tpl = loc ? LD64(loc + 0x18ULL) : 0;
++            if (!tpl) continue;
++            if (sparring_named(tpl, "random") || sparring_named(tpl, "Random")) continue;
++            valid[nvalid++] = tpl;
++        }
++        if (!nvalid) return 0;
++        uint32_t pick = (uint32_t)guest_invoke4(c, 0x7001237BC0ULL, 0, 0, nvalid, 0);
++        if (pick >= nvalid) pick %= nvalid;
++        c->x[0] = valid[pick];
++        return 1;
++    }
+     default: return -1;
+     }
+ }
+diff --git a/runtime/hle/sparring_rounds_hooks.inc b/runtime/hle/sparring_rounds_hooks.inc
+new file mode 100644
+index 0000000..52a101e
+--- /dev/null
++++ b/runtime/hle/sparring_rounds_hooks.inc
+@@ -0,0 +1,295 @@
++/* Local 1v1 Match Round Count selector (BO1 / BO3 [DEFAULT] / BO5 / BO7 / BO9).
++ * 100% native SF2 assets & majallab font:
++ *  - Placed directly on the empty top-center parchment of LocationSelectModule
++ *    between P1 and P2 arena names (zero box, zero overlap):
++ *      [L1] <-  BO3  -> [R1]
++ *             o  o           (1..5 native FightUI.Round_Done pips)
++ *  - L1 (KeyControlEvent 0x12) / R1 (KeyControlEvent 0x14) cycles 1..5 wins
++ *    needed (BO1=1, BO3=2, BO5=3, BO7=4, BO9=5).
++ *  - ALWAYS defaults to BO3 (2 wins) on fresh 1v1 entry; preserved across Rematch.
++ *  - Strictly PvP-only via GameUtils.PrepareFight (CreateFightPVP, 0x7000D44C54):
++ *    sets FightList.WinRounds (+0x6C, copied to FightData +0x1C in Fight.StartVS)
++ *    + P1/P2 ModelParameters.WinRounds (+0xF4).
++ *  - Fight HUD anti-overlap hook on RoundsPanel.Init (0x7000E64310, PvP-only):
++ *    BO1/BO3 stay 100% vanilla (pos=(+-125, 540), scale=1.0).
++ *    BO5/BO7/BO9 (3..5 pips) move cleanly below StylePanel (combo/style bar
++ *    bottom y=518.5) to pos=(+-110, 486) with scaled pips (0.86 / 0.82 / 0.76)
++ *    so there is 0px overlap with StylePanel, PauseButton, StyleName, Perks, or Combo.
++ *    Campaign / Raids / Dojo are 100% untouched. */
++
++enum {
++    BO_MIN_WINS     = 1u, /* BO1 */
++    BO_DEFAULT_WINS = 2u, /* BO3 */
++    BO_MAX_WINS     = 5u, /* BO9 */
++};
++
++typedef struct {
++    uint64_t bound_mod;
++    uint64_t root_go;
++    uint64_t root_rt;
++    uint64_t lbl;
++    uint64_t arr_l_img;
++    uint64_t arr_r_img;
++    uint64_t pip_go[BO_MAX_WINS];
++    uint64_t pip_rt[BO_MAX_WINS];
++    bool built;
++} SparringBoUi;
++
++static uint64_t g_bo_loc_module;
++static uint32_t g_bo_wins = BO_DEFAULT_WINS;
++static SparringBoUi g_bo_ui;
++
++RT_ON_RESET(reset_sparring_rounds) {
++    g_bo_loc_module = 0;
++    g_bo_wins = BO_DEFAULT_WINS;
++    memset(&g_bo_ui, 0, sizeof g_bo_ui);
++}
++
++static void sparring_rounds_reset_default(void) {
++    g_bo_wins = BO_DEFAULT_WINS;
++}
++
++static void bo_refresh_ui(Cpu *c) {
++    if (!g_bo_ui.built) return;
++    uint32_t wins = g_bo_wins;
++    if (wins < BO_MIN_WINS) wins = BO_MIN_WINS;
++    if (wins > BO_MAX_WINS) wins = BO_MAX_WINS;
++
++    char buf[8];
++    snprintf(buf, sizeof buf, "BO%u", wins * 2u - 1u);
++
++    if (g_bo_ui.lbl && wg_is_alive(c, g_bo_ui.lbl))
++        guest_invoke2(c, WG_LABEL_SETALIAS, g_bo_ui.lbl, guest_string(c, buf));
++    if (g_bo_ui.arr_l_img && wg_is_alive(c, g_bo_ui.arr_l_img))
++        wg_set_color(c, g_bo_ui.arr_l_img, 1.0f, 1.0f, 1.0f, wins > BO_MIN_WINS ? 0.95f : 0.22f);
++    if (g_bo_ui.arr_r_img && wg_is_alive(c, g_bo_ui.arr_r_img))
++        wg_set_color(c, g_bo_ui.arr_r_img, 1.0f, 1.0f, 1.0f, wins < BO_MAX_WINS ? 0.95f : 0.22f);
++
++    const float pip_step = 42.0f;
++    for (unsigned i = 0; i < BO_MAX_WINS; ++i) {
++        bool active = (i < wins);
++        if (g_bo_ui.pip_go[i] && wg_is_alive(c, g_bo_ui.pip_go[i]))
++            guest_invoke2(c, WG_GO_SETACTIVE, g_bo_ui.pip_go[i], active ? 1 : 0);
++        if (active && g_bo_ui.pip_rt[i] && wg_is_alive(c, g_bo_ui.pip_rt[i])) {
++            float px = ((float)i - 0.5f * (float)(wins - 1u)) * pip_step;
++            hp_set_pos_size(c, g_bo_ui.pip_rt[i], 0.5f, 0.5f, px, -38.0f, 34.0f, 34.0f);
++        }
++    }
++    if (g_bo_ui.root_rt && wg_is_alive(c, g_bo_ui.root_rt))
++        guest_invoke2(c, WG_TR_SETLASTSIBLING, g_bo_ui.root_rt, 0);
++}
++
++static bool bo_build(Cpu *c, uint64_t module) {
++    if (!module) return false;
++    if (g_bo_ui.built && g_bo_ui.bound_mod == module && wg_is_alive(c, g_bo_ui.root_go)) {
++        bo_refresh_ui(c);
++        return true;
++    }
++    memset(&g_bo_ui, 0, sizeof g_bo_ui);
++
++    uint64_t mod_tr = guest_invoke2(c, WG_COMP_TRANSFORM, module, 0);
++    uint64_t img_type = guest_invoke2(c, WG_TYPE_GET, 0,
++                                      guest_string(c, "UnityEngine.UI.Image, UnityEngine.UI"));
++    if (!mod_tr || !img_type) return false;
++
++    hp_destroy_child_if_exists(c, mod_tr, "SF2BoSelector");
++
++    uint64_t sp_btn_l = wg_atlas_sprite(c, "SwitchControls.ButtonL_dark");
++    uint64_t sp_btn_r = wg_atlas_sprite(c, "SwitchControls.ButtonR_dark");
++    uint64_t sp_arrow = hp_load_sprite(c, "ui/icons/", "arrow_icon");
++    if (!sp_arrow) sp_arrow = wg_atlas_sprite(c, "Hints.Arrow");
++    uint64_t sp_pip   = wg_atlas_sprite(c, "FightUI.Round_Done");
++
++    /* Top-center parchment gap between PlayerOne (x=-536) and PlayerTwo (x=+539), y=+535. */
++    uint64_t root_img = hp_make_img_px(c, module, mod_tr, img_type, "SF2BoSelector",
++                                       0.5f, 0.5f, 0.0f, 535.0f, 560.0f, 148.0f,
++                                       0, 0.0f, 0.0f, 0.0f, 0.0f);
++    if (!root_img) return false;
++    uint64_t root_rt = guest_invoke2(c, WG_COMP_TRANSFORM, root_img, 0);
++    guest_invoke2(c, WG_TR_SETLASTSIBLING, root_rt, 0);
++    g_bo_ui.root_rt = root_rt;
++    g_bo_ui.root_go = guest_invoke2(c, WG_COMP_GAMEOBJECT, root_img, 0);
++
++    uint64_t btn_l = hp_make_img_px(c, module, root_rt, img_type, "BoBtnL",
++                                    0.5f, 0.5f, -196.0f, 20.0f, 64.0f, 46.0f,
++                                    sp_btn_l, 1.0f, 1.0f, 1.0f, 0.92f);
++    if (btn_l) guest_invoke2(c, WG_IMG_PRESERVEASP, btn_l, 1);
++
++    uint64_t arr_l = hp_make_img_px(c, module, root_rt, img_type, "BoArrL",
++                                    0.5f, 0.5f, -128.0f, 20.0f, 30.0f, 52.0f,
++                                    sp_arrow, 1.0f, 1.0f, 1.0f, 0.95f);
++    if (arr_l) guest_invoke2(c, WG_IMG_PRESERVEASP, arr_l, 1);
++    g_bo_ui.arr_l_img = arr_l;
++
++    /* Clone LocationSelectModule's native PlayerOne LabelAlias (majallab font). */
++    uint64_t src_lbl = LD64(module + 0x80ULL);
++    if (!src_lbl) src_lbl = LD64(module + 0x88ULL);
++    g_bo_ui.lbl = hp_clone_label_px(c, src_lbl, root_rt,
++                                    0.5f, 0.5f, 0.0f, 18.0f, 200.0f, 84.0f,
++                                    62, 4 /* MiddleCenter */,
++                                    0.13f, 0.08f, 0.05f, 1.0f);
++
++    uint64_t arr_r = hp_make_img_px(c, module, root_rt, img_type, "BoArrR",
++                                    0.5f, 0.5f, 128.0f, 20.0f, 30.0f, 52.0f,
++                                    sp_arrow, 1.0f, 1.0f, 1.0f, 0.95f);
++    if (arr_r) {
++        guest_invoke2(c, WG_IMG_PRESERVEASP, arr_r, 1);
++        uint64_t arr_r_tr = guest_invoke2(c, WG_COMP_TRANSFORM, arr_r, 0);
++        hp_set_local_scale(c, arr_r_tr, -1.0f, 1.0f, 1.0f);
++    }
++    g_bo_ui.arr_r_img = arr_r;
++
++    uint64_t btn_r = hp_make_img_px(c, module, root_rt, img_type, "BoBtnR",
++                                    0.5f, 0.5f, 196.0f, 20.0f, 64.0f, 46.0f,
++                                    sp_btn_r, 1.0f, 1.0f, 1.0f, 0.92f);
++    if (btn_r) guest_invoke2(c, WG_IMG_PRESERVEASP, btn_r, 1);
++
++    /* 5 native FightUI.Round_Done pips (centered row underneath BO label). */
++    for (unsigned i = 0; i < BO_MAX_WINS; ++i) {
++        char pname[16];
++        snprintf(pname, sizeof pname, "BoPip_%u", i);
++        uint64_t pip = hp_make_img_px(c, module, root_rt, img_type, pname,
++                                      0.5f, 0.5f, 0.0f, -38.0f, 34.0f, 34.0f,
++                                      sp_pip, 1.0f, 1.0f, 1.0f, 1.0f);
++        if (pip) {
++            guest_invoke2(c, WG_IMG_PRESERVEASP, pip, 1);
++            g_bo_ui.pip_rt[i] = guest_invoke2(c, WG_COMP_TRANSFORM, pip, 0);
++            g_bo_ui.pip_go[i] = guest_invoke2(c, WG_COMP_GAMEOBJECT, pip, 0);
++        }
++    }
++
++    g_bo_ui.bound_mod = module;
++    g_bo_ui.built = true;
++    bo_refresh_ui(c);
++    LOG("[sparring-bo] built BO1-BO9 selector on LocationSelectModule (cur=BO%u lbl=%llx pip=%llx)\n",
++        g_bo_wins * 2u - 1u, (unsigned long long)g_bo_ui.lbl, (unsigned long long)sp_pip);
++    return true;
++}
++
++static void sparring_rounds_free(Cpu *c) {
++    /* Free UI handles only; preserve g_bo_wins for Fight & Rematch! */
++    if (g_bo_ui.root_go && wg_is_alive(c, g_bo_ui.root_go))
++        guest_invoke2(c, WG_OBJ_DESTROY, 0, g_bo_ui.root_go);
++    memset(&g_bo_ui, 0, sizeof g_bo_ui);
++    g_bo_loc_module = 0;
++}
++
++static void sparring_rounds_pump(Cpu *c) {
++    if (!g_bo_loc_module) return;
++    if (!wg_is_alive(c, g_bo_loc_module)) {
++        g_bo_loc_module = 0;
++        memset(&g_bo_ui, 0, sizeof g_bo_ui);
++        return;
++    }
++    if (!g_bo_ui.built || g_bo_ui.bound_mod != g_bo_loc_module || !wg_is_alive(c, g_bo_ui.root_go))
++        bo_build(c, g_bo_loc_module);
++}
++
++static void bo_get_anchored_pos(Cpu *c, uint64_t rt, float *out_x, float *out_y) {
++    *out_x = 0.0f;
++    *out_y = 0.0f;
++    if (!rt) return;
++    Cpu saved = *c;
++    c->x[0] = rt;
++    c->x[1] = 0;
++    guest_call(c, 0x700123A410ULL); /* RectTransform.get_anchoredPosition */
++    memcpy(out_x, &c->v[0], sizeof *out_x);
++    memcpy(out_y, &c->v[1], sizeof *out_y);
++    *c = saved;
++}
++
++static void bo_layout_rounds_panel(Cpu *c, uint64_t panel, uint32_t wins) {
++    if (!panel || wins == 0u) return;
++    uint64_t fight = guest_invoke2(c, 0x7000C91C70ULL, 0, 0); /* Fight.get_CurrentFight */
++    uint64_t list = fight ? LD64(fight + 0x30ULL) : 0;
++    if (!list || LD32(list + 0x18ULL) != 0x12u) return; /* Strictly PvP only */
++
++    uint64_t rt = guest_invoke2(c, WG_COMP_TRANSFORM, panel, 0);
++    if (!rt) return;
++    float px = 0.0f, py = 0.0f;
++    bo_get_anchored_pos(c, rt, &px, &py);
++    if ((px > -50.0f && px < 50.0f) || py < 400.0f) return; /* Only ViewerFight HUD panels */
++
++    float sign = (px < 0.0f) ? -1.0f : 1.0f;
++    float target_x, target_y, scale;
++    if (wins <= 2u) {
++        /* BO1 / BO3: 100% vanilla position & scale */
++        target_x = sign * 125.0f;
++        target_y = 540.0f;
++        scale = 1.0f;
++    } else {
++        /* BO5 / BO7 / BO9 (3..5 pips):
++         * StylePanel (combo/style bar) spans x=[+-312, +-670], y=[518.5, 561.5].
++         * Place RoundsPanel cleanly underneath StylePanel at y=486.0 (12-14px gap),
++         * pinned to inner edge x=+-110.0 (27px clear of PauseButton at +-83,
++         * flush with PlayerLifeBar inner edge +-106, well clear of StyleName/Perks/Combo). */
++        target_x = sign * 110.0f;
++        target_y = 486.0f;
++        if (wins == 3u)      scale = 0.86f; /* 3 pips: 170px -> x=[+-110, +-280] */
++        else if (wins == 4u) scale = 0.82f; /* 4 pips: 216px -> x=[+-110, +-326] */
++        else                 scale = 0.76f; /* 5 pips: 251px -> x=[+-110, +-361] */
++    }
++    guest_set_vec2(c, WG_RT_ANCHOREDPOS, rt, target_x, target_y);
++    hp_set_local_scale(c, rt, scale, scale, 1.0f);
++    LOG("[sparring-bo] HUD RoundsPanel(%s) wins=%u -> pos=(%.0f,%.0f) scale=%.2f\n",
++        sign < 0.0f ? "L" : "R", wins, target_x, target_y, scale);
++}
++
++static void sparring_rounds_apply_pvp(uint64_t fight_list, uint64_t p1, uint64_t p2) {
++    uint32_t wins = g_bo_wins;
++    if (wins < BO_MIN_WINS) wins = BO_MIN_WINS;
++    if (wins > BO_MAX_WINS) wins = BO_MAX_WINS;
++    /* FightList.WinRounds lives at +0x6C (copied by Fight.StartVS into FightData +0x1C,
++     * then into P1/P2 ModelParameters +0xF4 and RoundsPanel.Init). Always write it
++     * so returning from BO9 to BO3 resets cleanly; Rematch re-reads FightList +0x6C. */
++    uint32_t old_w = fight_list ? LD32(fight_list + 0x6CULL) : 0u;
++    if (fight_list) ST32(fight_list + 0x6CULL, wins);
++    if (p1) ST32(p1 + 0xF4ULL, wins);
++    if (p2) ST32(p2 + 0xF4ULL, wins);
++    LOG("[sparring-bo] PvP FightList+0x6C WinRounds: %u -> %u (BO%u)\n",
++        old_w, wins, wins * 2u - 1u);
++}
++
++static int sparring_rounds_hook(Cpu *c, uint64_t site) {
++    switch (site) {
++    case 0x7000E45EA0ULL: /* LocationSelectModule.OnActivated */
++        g_bo_loc_module = c->x[0];
++        bo_build(c, g_bo_loc_module);
++        return -1; /* MUST return -1 so lan_ui_hook and vanilla OnActivated run! */
++
++    case 0x7000D98C30ULL: { /* SelectModule.OnControlDown(this, ctrlType, devId, btn) */
++        if (!g_bo_loc_module || c->x[0] != g_bo_loc_module) return -1;
++        uint32_t btn = (uint32_t)c->x[3];
++        if (btn == 0x12u) { /* L1 (LeftBumper -> KeyControlEvent 0x12) */
++            if (g_bo_wins > BO_MIN_WINS) {
++                g_bo_wins--;
++                bo_refresh_ui(c);
++                guest_invoke2(c, WG_SFX_FOCUS, 0, 0);
++            }
++            return 1;
++        }
++        if (btn == 0x14u) { /* R1 (RightBumper -> KeyControlEvent 0x14) */
++            if (g_bo_wins < BO_MAX_WINS) {
++                g_bo_wins++;
++                bo_refresh_ui(c);
++                guest_invoke2(c, WG_SFX_FOCUS, 0, 0);
++            }
++            return 1;
++        }
++        return -1;
++    }
++
++    case 0x7000D98DE0ULL: { /* SelectModule.OnControlUp(this, ctrlType, devId, btn) */
++        if (!g_bo_loc_module || c->x[0] != g_bo_loc_module) return -1;
++        uint32_t btn = (uint32_t)c->x[3];
++        if (btn == 0x12u || btn == 0x14u) return 1;
++        return -1;
++    }
++
++    case 0x7000E64310ULL: /* RoundsPanel.Init(this, winRounds) */
++        bo_layout_rounds_panel(c, c->x[0], (uint32_t)c->x[1]);
++        return 0; /* Run vanilla RoundsPanel.Init immediately after */
++
++    default: return -1;
++    }
++}
+diff --git a/runtime/hle/sparring_weapon_grid.inc b/runtime/hle/sparring_weapon_grid.inc
+new file mode 100644
+index 0000000..2dff36f
+--- /dev/null
++++ b/runtime/hle/sparring_weapon_grid.inc
+@@ -0,0 +1,688 @@
++/* Sober semi-transparent 5x4 icon-only weapon grid mini-window for local 1v1 Sparring.
++ * Uses 100% native SF2 atlases (DialogScroll, CommonScrolls, ProfilePieces, PVP, Items)
++ * and cloned native LabelAlias (majallab font). Independent per player (P1 left/blue,
++ * P2 right/orange) so both players can browse characters or weapons simultaneously. */
++
++#define WG_COLS 5u
++#define WG_ROWS 4u
++#define WG_CELLS (WG_COLS * WG_ROWS)
++
++enum {
++    WG_TYPE_GET          = 0x70008EA5C0ULL,
++    WG_OBJ_INSTANTIATE   = 0x70012333A0ULL,
++    WG_OBJ_DESTROY       = 0x7001233760ULL,
++    WG_OBJ_ALIVE         = 0x7001230500ULL,
++    WG_COMP_TRANSFORM    = 0x700121E6B0ULL,
++    WG_COMP_GAMEOBJECT   = 0x700121E720ULL,
++    WG_COMP_GETCOMP      = 0x700121E790ULL,
++    WG_GO_SETACTIVE      = 0x7001226480ULL,
++    WG_TR_FIND           = 0x70015DA040ULL,
++    WG_TR_SETLASTSIBLING = 0x70015D9EE0ULL,
++    WG_RT_ANCHORMIN      = 0x700123A050ULL,
++    WG_RT_ANCHORMAX      = 0x700123A250ULL,
++    WG_RT_ANCHOREDPOS    = 0x700123A550ULL,
++    WG_RT_SIZEDELTA      = 0x700123A7D0ULL,
++    WG_RT_PIVOT          = 0x700123A9D0ULL,
++    WG_IMG_SETSPRITE     = 0x700010D790ULL,
++    WG_IMG_PRESERVEASP   = 0x700011D690ULL,
++    WG_GRAPHIC_SETCOLOR  = 0x7000114F90ULL,
++    WG_RES_GETSPRITE     = 0x7000D99CE0ULL,
++    WG_PATH_ITEMS        = 0x7000E22400ULL,
++    WG_PATH_USERS        = 0x7000E224A0ULL,
++    WG_ICON_CHECK        = 0x7000DDDDA0ULL,
++    WG_LABEL_SETMODE     = 0x7000E73B90ULL,
++    WG_LABEL_SETFONTSIZE = 0x7000E72180ULL,
++    WG_LABEL_SETALIAS    = 0x7000E71230ULL,
++    WG_TEXT_SETALIGN     = 0x70005DD0F0ULL,
++    WG_SFX_FOCUS         = 0x7000EF7E30ULL,
++    WG_SHOW_PHASE        = 0x7000E46DE0ULL,
++    WG_IS_TWO_CTRL       = 0x7000D982C0ULL,
++    WG_GET_P1_CTRL       = 0x7000D94DD0ULL,
++};
++
++typedef struct {
++    uint64_t root_go;
++    uint64_t root_rt;
++    uint64_t hdr_name;    /* LabelAlias* (localized weapon name, real majallab font) */
++    uint64_t hdr_name_rt; /* RectTransform* for shifting cleanly when enchant icon is shown/hidden */
++    uint64_t hdr_ench_img;/* Image* (official Enchantments.* sprite next to weapon name) */
++    uint64_t hdr_ench_go; /* GameObject* toggled active only when weapon has an enchantment */
++    uint64_t hdr_count;   /* LabelAlias* ("12 / 106", real majallab font) */
++    uint64_t cell_icon[WG_CELLS];
++    uint64_t cell_go[WG_CELLS];
++    uint64_t cursor_rt;
++    uint64_t thumb_rt;
++    uint64_t bound_list;
++    uint64_t bound_pw;
++    unsigned selected_idx;
++    unsigned first_row;
++    unsigned total_count;
++    bool built;
++    bool visible;
++    bool l1_held;
++    bool r1_held;
++    int hold_dir;         /* -5, +5, -1, +1 or 0 */
++    uint64_t hold_next_ns;
++} SparringWeaponGrid;
++
++static uint64_t g_wg_char_module;
++static SparringWeaponGrid g_wg[2];
++static bool g_wg_in_update_content;
++static bool g_wg_in_show_phase;
++
++RT_ON_RESET(reset_sparring_weapon_grid) {
++    g_wg_char_module = 0;
++    memset(g_wg, 0, sizeof g_wg);
++    g_wg_in_update_content = false;
++    g_wg_in_show_phase = false;
++}
++
++static bool wg_is_alive(Cpu *c, uint64_t obj) {
++    if (!obj) return false;
++    return (guest_invoke4(c, WG_OBJ_ALIVE, 0, obj, 0, 0) & 1u) == 0;
++}
++
++static unsigned wg_list_count(uint64_t list) {
++    if (!list) return 0;
++    int32_t sz = (int32_t)LD32(list + 0x18ULL);
++    return sz > 0 ? (unsigned)sz : 0;
++}
++
++static uint64_t wg_list_item(uint64_t list, unsigned idx) {
++    if (!list) return 0;
++    uint64_t arr = LD64(list + 0x10ULL);
++    if (!arr) return 0;
++    uint32_t cap = LD32(arr + 0x18ULL);
++    if (idx >= cap) return 0;
++    return LD64(arr + 0x20ULL + (uint64_t)idx * 8ULL);
++}
++
++static void wg_set_color(Cpu *c, uint64_t graphic, float r, float g, float b, float a) {
++    if (!graphic) return;
++    const float col[4] = { r, g, b, a };
++    Cpu saved = *c;
++    c->x[0] = graphic; c->x[1] = 0;
++    for (unsigned i = 0; i < 4; ++i) { c->v[i] = 0; memcpy(&c->v[i], &col[i], 4); }
++    guest_call(c, WG_GRAPHIC_SETCOLOR);
++    *c = saved;
++}
++
++static void wg_set_rect(Cpu *c, uint64_t rt, float x0, float y0, float x1, float y1) {
++    if (!rt) return;
++    guest_set_vec2(c, WG_RT_ANCHORMIN, rt, x0, y0);
++    guest_set_vec2(c, WG_RT_ANCHORMAX, rt, x1, y1);
++    guest_set_vec2(c, WG_RT_PIVOT, rt, 0.5f, 0.5f);
++    guest_set_vec2(c, WG_RT_ANCHOREDPOS, rt, 0.0f, 0.0f);
++    guest_set_vec2(c, WG_RT_SIZEDELTA, rt, 0.0f, 0.0f);
++}
++
++static uint64_t wg_atlas_sprite(Cpu *c, const char *sprite_name) {
++    return guest_invoke4(c, WG_RES_GETSPRITE, 0,
++                         guest_string(c, "ui/atlases/"),
++                         guest_string(c, sprite_name), 0);
++}
++
++static uint64_t wg_weapon_sprite(Cpu *c, uint64_t item) {
++    if (!item) return 0;
++    uint64_t img_name = LD64(item + 0x18ULL);
++    if (!img_name) return 0;
++    uint64_t checked = guest_invoke4(c, WG_ICON_CHECK, 0, img_name, 0, 0);
++    if (!checked) checked = img_name;
++    /* WeaponPvpCell uses UsersTexture for PVP_Random_* and ItemsTexture for all weapons. */
++    uint64_t item_name = LD64(item + 0x10ULL);
++    bool is_rnd = item_name &&
++                  (sparring_named(item_name, "WEAPON_RANDOM") ||
++                   sparring_named(item_name, "WEAPON_DEFAULT_RANDOM"));
++    uint64_t folder = guest_invoke2(c, is_rnd ? WG_PATH_USERS : WG_PATH_ITEMS, 0, 0);
++    uint64_t sp = folder ? guest_invoke4(c, WG_RES_GETSPRITE, 0, folder, checked, 0) : 0;
++    if (!sp) {
++        uint64_t alt = guest_invoke2(c, is_rnd ? WG_PATH_ITEMS : WG_PATH_USERS, 0, 0);
++        if (alt) sp = guest_invoke4(c, WG_RES_GETSPRITE, 0, alt, checked, 0);
++    }
++    if (!sp) sp = guest_invoke4(c, WG_RES_GETSPRITE, 0, guest_string(c, "ui/atlases/"), checked, 0);
++    return sp;
++}
++
++static uint64_t wg_weapon_enchant_sprite(Cpu *c, uint64_t item) {
++    if (!item) return 0;
++    /* Exact vanilla WeaponPvpCell.set_ItemInfo path: ItemInfo.FightEnchantments (+0x1D8) -> PerkInfoItem.Image (+0x28). */
++    uint64_t ench_list = LD64(item + 0x1D8ULL);
++    if (!ench_list || wg_list_count(ench_list) == 0) return 0;
++    uint64_t perk = wg_list_item(ench_list, 0);
++    uint64_t img_str = perk ? LD64(perk + 0x28ULL) : 0;
++    if (!img_str) return 0;
++    char img_name[96];
++    if (!dev_read_string(img_str, img_name, sizeof img_name) || !img_name[0]) return 0;
++    char full_name[128];
++    snprintf(full_name, sizeof full_name, "Enchantments.%s", img_name);
++    uint64_t sp = wg_atlas_sprite(c, full_name);
++    if (!sp) sp = guest_invoke4(c, WG_RES_GETSPRITE, 0, guest_string(c, "UI/Atlases/"), guest_string(c, full_name), 0);
++    if (!sp) sp = wg_atlas_sprite(c, img_name);
++    return sp;
++}
++
++static uint64_t wg_phase_box(uint64_t module, unsigned player) {
++    if (!module || player > 1) return 0;
++    return LD64(module + (player == 0 ? 0x80ULL : 0x88ULL));
++}
++
++static uint64_t wg_phase_at(uint64_t box, unsigned idx) {
++    if (!box) return 0;
++    uint64_t phases = LD64(box + 0x40ULL);
++    if (!phases || LD32(phases + 0x18ULL) <= idx) return 0;
++    return LD64(phases + 0x20ULL + (uint64_t)idx * 8ULL);
++}
++
++static bool wg_should_show(uint64_t box) {
++    if (!box) return false;
++    if (LD32(box + 0x54ULL) != 0) return false; /* CurrentPhase != PhaseWeapon */
++    if (LD8(box + 0x50ULL) != 0) return false;  /* Player already confirmed Ready */
++    uint64_t pc = wg_phase_at(box, 2);
++    if (pc && sparring_fixed_loadout(LD64(pc + 0x38ULL))) return false;
++    uint64_t pw = wg_phase_at(box, 0);
++    if (!pw || !wg_list_count(LD64(pw + 0x68ULL))) return false;
++    return true;
++}
++
++static void wg_set_vanilla_carousel(Cpu *c, uint64_t pw, bool active) {
++    if (!pw) return;
++    uint64_t pw_tr = guest_invoke2(c, WG_COMP_TRANSFORM, pw, 0);
++    if (!pw_tr) return;
++    static const char *const hide_names[] = {
++        "TableView", "LeftArrow", "RightArrow", "ResetHint", "PhaseLabel"
++    };
++    for (unsigned i = 0; i < 5; ++i) {
++        uint64_t ch = guest_invoke2(c, WG_TR_FIND, pw_tr, guest_string(c, hide_names[i]));
++        if (!ch) continue;
++        uint64_t go = guest_invoke2(c, WG_COMP_GAMEOBJECT, ch, 0);
++        if (go) guest_invoke2(c, WG_GO_SETACTIVE, go, active ? 1 : 0);
++    }
++}
++
++static uint64_t wg_make_img(Cpu *c, uint64_t src_comp, uint64_t parent_rt, uint64_t img_type,
++                            const char *name, float x0, float y0, float x1, float y1,
++                            uint64_t sprite, float r, float g, float b, float a) {
++    uint64_t img = sparring_create_graphic(c, src_comp, parent_rt, img_type, name);
++    if (!img) return 0;
++    uint64_t rt = guest_invoke2(c, WG_COMP_TRANSFORM, img, 0);
++    wg_set_rect(c, rt, x0, y0, x1, y1);
++    guest_invoke2(c, WG_IMG_SETSPRITE, img, sprite);
++    wg_set_color(c, img, r, g, b, a);
++    return img;
++}
++
++static uint64_t wg_clone_label(Cpu *c, uint64_t pw, uint64_t parent_rt,
++                               float x0, float y0, float x1, float y1,
++                               int font_size, int align, bool raw_mode,
++                               float r, float g, float b, float a) {
++    uint64_t pw_tr = guest_invoke2(c, WG_COMP_TRANSFORM, pw, 0);
++    if (!pw_tr) return 0;
++    uint64_t src_tr = guest_invoke2(c, WG_TR_FIND, pw_tr, guest_string(c, "PhaseLabel"));
++    if (!src_tr) return 0;
++    uint64_t lbl_type = guest_invoke2(c, WG_TYPE_GET, 0,
++                                      guest_string(c, "Nekki.SF2.GUI.LabelAlias, Assembly-CSharp"));
++    if (!lbl_type) return 0;
++    uint64_t src_lbl = guest_invoke2(c, WG_COMP_GETCOMP, src_tr, lbl_type);
++    if (!src_lbl) return 0;
++    uint64_t lbl = guest_invoke4(c, WG_OBJ_INSTANTIATE, 0, src_lbl, parent_rt, 0);
++    if (!lbl) return 0;
++    uint64_t go = guest_invoke2(c, WG_COMP_GAMEOBJECT, lbl, 0);
++    if (go) guest_invoke2(c, WG_GO_SETACTIVE, go, 1);
++    uint64_t rt = guest_invoke2(c, WG_COMP_TRANSFORM, lbl, 0);
++    wg_set_rect(c, rt, x0, y0, x1, y1);
++    guest_invoke2(c, WG_LABEL_SETMODE, lbl, raw_mode ? 1 : 0);
++    guest_invoke2(c, WG_LABEL_SETFONTSIZE, lbl, (uint64_t)font_size);
++    uint64_t txt_type = guest_invoke2(c, WG_TYPE_GET, 0,
++                                      guest_string(c, "UnityEngine.UI.Text, UnityEngine.UI"));
++    uint64_t txt = txt_type ? guest_invoke2(c, WG_COMP_GETCOMP, lbl, txt_type) : 0;
++    if (txt) {
++        guest_invoke2(c, WG_TEXT_SETALIGN, txt, (uint64_t)align);
++        wg_set_color(c, txt, r, g, b, a);
++    }
++    return lbl;
++}
++
++static bool wg_build(Cpu *c, unsigned player, uint64_t module, uint64_t pw) {
++    SparringWeaponGrid *wg = &g_wg[player];
++    if (wg->built && wg_is_alive(c, wg->root_go)) return true;
++    memset(wg, 0, sizeof *wg);
++
++    uint64_t mod_tr = guest_invoke2(c, WG_COMP_TRANSFORM, module, 0);
++    uint64_t img_type = guest_invoke2(c, WG_TYPE_GET, 0,
++                                      guest_string(c, "UnityEngine.UI.Image, UnityEngine.UI"));
++    if (!mod_tr || !img_type) return false;
++
++    /* Root semi-transparent container on P1 left half or P2 right half */
++    float wx0 = (player == 0) ? 0.032f : 0.518f;
++    float wx1 = (player == 0) ? 0.482f : 0.968f;
++    float wy0 = 0.068f, wy1 = 0.892f;
++
++    uint64_t root_img = wg_make_img(c, module, mod_tr, img_type,
++                                    player == 0 ? "SF2WeaponGrid_P1" : "SF2WeaponGrid_P2",
++                                    wx0, wy0, wx1, wy1, 0, 0.0f, 0.0f, 0.0f, 0.0f);
++    if (!root_img) return false;
++    wg->root_rt = guest_invoke2(c, WG_COMP_TRANSFORM, root_img, 0);
++    wg->root_go = guest_invoke2(c, WG_COMP_GAMEOBJECT, root_img, 0);
++    guest_invoke2(c, WG_TR_SETLASTSIBLING, wg->root_rt, 0);
++
++    /* Subtle drop shadow behind scroll */
++    wg_make_img(c, module, wg->root_rt, img_type, "Shadow",
++                0.012f, -0.012f, 1.012f, 0.988f, 0, 0.0f, 0.0f, 0.0f, 0.42f);
++
++    /* Semi-transparent native parchment backdrop (~84% opacity) */
++    uint64_t sp_bg     = wg_atlas_sprite(c, "DialogScroll.Background_Center");
++    uint64_t sp_pap_l  = wg_atlas_sprite(c, "CommonScrolls.Paper_left");
++    uint64_t sp_pap_r  = wg_atlas_sprite(c, "CommonScrolls.Paper_right");
++    uint64_t sp_roll   = wg_atlas_sprite(c, "CommonScrolls.Roll_center");
++    uint64_t sp_cap    = wg_atlas_sprite(c, "CommonScrolls.Roll_left");
++    uint64_t sp_axe    = wg_atlas_sprite(c, "PVP.phase_weapon_active");
++    uint64_t sp_frame  = wg_atlas_sprite(c, player == 0 ? "PVP.player_frame_blue" : "PVP.player_frame_orange");
++
++    wg_make_img(c, module, wg->root_rt, img_type, "Parchment",
++                0.014f, 0.018f, 0.986f, 0.982f, sp_bg, 1.0f, 1.0f, 1.0f, 0.84f);
++    wg_make_img(c, module, wg->root_rt, img_type, "PaperL",
++                0.004f, 0.018f, 0.024f, 0.982f, sp_pap_l, 1.0f, 1.0f, 1.0f, 0.90f);
++    wg_make_img(c, module, wg->root_rt, img_type, "PaperR",
++                0.976f, 0.018f, 0.996f, 0.982f, sp_pap_r, 1.0f, 1.0f, 1.0f, 0.90f);
++
++    /* Top and bottom native wooden/gold scroll rollers */
++    wg_make_img(c, module, wg->root_rt, img_type, "RollTop",
++                0.020f, 0.968f, 0.980f, 0.996f, sp_roll, 1.0f, 1.0f, 1.0f, 0.96f);
++    wg_make_img(c, module, wg->root_rt, img_type, "RollBot",
++                0.020f, 0.004f, 0.980f, 0.032f, sp_roll, 1.0f, 1.0f, 1.0f, 0.96f);
++    wg_make_img(c, module, wg->root_rt, img_type, "CapTL",
++                -0.006f, 0.964f, 0.034f, 1.000f, sp_cap, 1.0f, 1.0f, 1.0f, 0.96f);
++    wg_make_img(c, module, wg->root_rt, img_type, "CapTR",
++                0.966f, 0.964f, 1.006f, 1.000f, sp_cap, 1.0f, 1.0f, 1.0f, 0.96f);
++    wg_make_img(c, module, wg->root_rt, img_type, "CapBL",
++                -0.006f, 0.000f, 0.034f, 0.036f, sp_cap, 1.0f, 1.0f, 1.0f, 0.96f);
++    wg_make_img(c, module, wg->root_rt, img_type, "CapBR",
++                0.966f, 0.000f, 1.006f, 0.036f, sp_cap, 1.0f, 1.0f, 1.0f, 0.96f);
++
++    /* Header bar: golden weapon icon + weapon enchantment icon + localized weapon name + counter */
++    uint64_t axe = wg_make_img(c, module, wg->root_rt, img_type, "HdrAxe",
++                               0.026f, 0.892f, 0.088f, 0.954f, sp_axe, 1.0f, 1.0f, 1.0f, 1.0f);
++    if (axe) guest_invoke2(c, WG_IMG_PRESERVEASP, axe, 1);
++
++    uint64_t ench = wg_make_img(c, module, wg->root_rt, img_type, "HdrEnch",
++                                0.094f, 0.888f, 0.164f, 0.958f, 0, 1.0f, 1.0f, 1.0f, 1.0f);
++    if (ench) {
++        guest_invoke2(c, WG_IMG_PRESERVEASP, ench, 1);
++        wg->hdr_ench_img = ench;
++        wg->hdr_ench_go = guest_invoke2(c, WG_COMP_GAMEOBJECT, ench, 0);
++        if (wg->hdr_ench_go) guest_invoke2(c, WG_GO_SETACTIVE, wg->hdr_ench_go, 0);
++    }
++
++    wg->hdr_name = wg_clone_label(c, pw, wg->root_rt,
++                                  0.098f, 0.884f, 0.788f, 0.960f,
++                                  40, 3 /* MiddleLeft */, false,
++                                  0.96f, 0.91f, 0.79f, 1.0f);
++    wg->hdr_name_rt = wg->hdr_name ? guest_invoke2(c, WG_COMP_TRANSFORM, wg->hdr_name, 0) : 0;
++    wg->hdr_count = wg_clone_label(c, pw, wg->root_rt,
++                                   0.792f, 0.884f, 0.968f, 0.960f,
++                                   34, 5 /* MiddleRight */, true,
++                                   0.89f, 0.80f, 0.63f, 0.94f);
++
++    /* Recessed dark brown grid tray (matching SF2 CharacterContent tone) */
++    uint64_t tray = wg_make_img(c, module, wg->root_rt, img_type, "Tray",
++                                0.026f, 0.040f, 0.950f, 0.880f, 0,
++                                0.16f, 0.11f, 0.07f, 0.80f);
++    uint64_t tray_rt = guest_invoke2(c, WG_COMP_TRANSFORM, tray, 0);
++
++    /* Clean box-free 5x4 grid: subtle hairline dividers only, maximized weapon icons! */
++    const float pad = 0.008f, gap_x = 0.004f, gap_y = 0.004f;
++    const float cw = (1.0f - 2.0f * pad - 4.0f * gap_x) / 5.0f;
++    const float ch = (1.0f - 2.0f * pad - 3.0f * gap_y) / 4.0f;
++    for (unsigned cidx = 1; cidx < WG_COLS; ++cidx) {
++        float lx = pad + (float)cidx * (cw + gap_x) - gap_x * 0.5f;
++        char lname[16];
++        snprintf(lname, sizeof lname, "GridV_%u", cidx);
++        wg_make_img(c, module, tray_rt, img_type, lname,
++                    lx - 0.001f, pad, lx + 0.001f, 1.0f - pad, 0,
++                    0.82f, 0.72f, 0.54f, 0.14f);
++    }
++    for (unsigned ridx = 1; ridx < WG_ROWS; ++ridx) {
++        float ly = 1.0f - pad - (float)ridx * (ch + gap_y) + gap_y * 0.5f;
++        char lname[16];
++        snprintf(lname, sizeof lname, "GridH_%u", ridx);
++        wg_make_img(c, module, tray_rt, img_type, lname,
++                    pad, ly - 0.001f, 1.0f - pad, ly + 0.001f, 0,
++                    0.82f, 0.72f, 0.54f, 0.14f);
++    }
++
++    for (unsigned idx = 0; idx < WG_CELLS; ++idx) {
++        unsigned r = idx / WG_COLS, col = idx % WG_COLS;
++        float x0 = pad + (float)col * (cw + gap_x), x1 = x0 + cw;
++        float y1 = 1.0f - pad - (float)r * (ch + gap_y), y0 = y1 - ch;
++        char cname[24];
++        snprintf(cname, sizeof cname, "WIcon_%u", idx);
++        /* Direct icon-only grid cell: ZERO box sprite, icons fill ~98% of cell! */
++        uint64_t icon = wg_make_img(c, module, tray_rt, img_type, cname,
++                                    x0 + 0.002f, y0 + 0.002f, x1 - 0.002f, y1 - 0.002f,
++                                    0, 0.88f, 0.88f, 0.88f, 0.95f);
++        if (icon) guest_invoke2(c, WG_IMG_PRESERVEASP, icon, 1);
++        wg->cell_icon[idx] = icon;
++        wg->cell_go[idx] = icon ? guest_invoke2(c, WG_COMP_GAMEOBJECT, icon, 0) : 0;
++    }
++
++    /* Active player selection frame rendered on top of the selected cell */
++    uint64_t cur = wg_make_img(c, module, tray_rt, img_type, "Cursor",
++                               pad, 1.0f - pad - ch, pad + cw, 1.0f - pad,
++                               sp_frame, 1.0f, 1.0f, 1.0f, 1.0f);
++    wg->cursor_rt = guest_invoke2(c, WG_COMP_TRANSFORM, cur, 0);
++
++    /* Minimalist scrollbar on right edge */
++    uint64_t sb_track = wg_make_img(c, module, wg->root_rt, img_type, "ScrollTrack",
++                                    0.959f, 0.052f, 0.971f, 0.868f, 0,
++                                    0.14f, 0.09f, 0.06f, 0.65f);
++    uint64_t sb_rt = guest_invoke2(c, WG_COMP_TRANSFORM, sb_track, 0);
++    float tr = (player == 0) ? 0.31f : 0.95f;
++    float tg = (player == 0) ? 0.67f : 0.58f;
++    float tb = (player == 0) ? 0.94f : 0.19f;
++    uint64_t thumb = wg_make_img(c, module, sb_rt, img_type, "ScrollThumb",
++                                 0.0f, 0.80f, 1.0f, 1.0f, 0, tr, tg, tb, 0.92f);
++    wg->thumb_rt = guest_invoke2(c, WG_COMP_TRANSFORM, thumb, 0);
++
++    wg->built = true;
++    wg->visible = false;
++    guest_invoke2(c, WG_GO_SETACTIVE, wg->root_go, 0);
++    LOG("[sparring] built 5x4 weapon grid window for P%u\n", player + 1);
++    return true;
++}
++
++static void wg_refresh(Cpu *c, unsigned player, uint64_t pw) {
++    SparringWeaponGrid *wg = &g_wg[player];
++    if (!wg->built || !pw) return;
++    uint64_t list = LD64(pw + 0x68ULL);
++    unsigned count = wg_list_count(list);
++    if (!count) return;
++    wg->bound_list = list;
++    wg->bound_pw = pw;
++    wg->total_count = count;
++
++    if (wg->selected_idx >= count) wg->selected_idx = 0;
++    unsigned total_rows = (count + WG_COLS - 1u) / WG_COLS;
++    unsigned max_first = total_rows > WG_ROWS ? total_rows - WG_ROWS : 0;
++    unsigned sel_row = wg->selected_idx / WG_COLS;
++    if (sel_row < wg->first_row) wg->first_row = sel_row;
++    else if (sel_row >= wg->first_row + WG_ROWS) wg->first_row = sel_row - (WG_ROWS - 1u);
++    if (wg->first_row > max_first) wg->first_row = max_first;
++
++    /* Sync native PhaseWeapon state so PhasePerks and StartFight use exact chosen weapon */
++    wg_set_vanilla_carousel(c, pw, false);
++    uint64_t sel_item = wg_list_item(list, wg->selected_idx);
++    ST32(pw + 0x80ULL, wg->selected_idx);
++    if (sel_item) ST64(pw + 0x78ULL, sel_item);
++    ST8(pw + 0x88ULL, wg->selected_idx == 0 ? 1u : 0u);
++    ST8(pw + 0x89ULL, 0u);
++
++    /* Update header enchantment icon + localized weapon name + counter */
++    uint64_t ench_sp = sel_item ? wg_weapon_enchant_sprite(c, sel_item) : 0;
++    if (wg->hdr_ench_go && wg->hdr_ench_img) {
++        if (ench_sp) {
++            guest_invoke2(c, WG_IMG_SETSPRITE, wg->hdr_ench_img, ench_sp);
++            guest_invoke2(c, WG_GO_SETACTIVE, wg->hdr_ench_go, 1);
++        } else {
++            guest_invoke2(c, WG_GO_SETACTIVE, wg->hdr_ench_go, 0);
++        }
++    }
++    if (wg->hdr_name_rt) {
++        wg_set_rect(c, wg->hdr_name_rt, ench_sp ? 0.172f : 0.098f, 0.884f, 0.788f, 0.960f);
++    }
++    if (wg->hdr_name && sel_item) {
++        uint64_t alias = LD64(sel_item + 0x10ULL);
++        if (alias) guest_invoke2(c, WG_LABEL_SETALIAS, wg->hdr_name, alias);
++    }
++    if (wg->hdr_count) {
++        char buf[32];
++        snprintf(buf, sizeof buf, "%u / %u", wg->selected_idx + 1u, count);
++        guest_invoke2(c, WG_LABEL_SETALIAS, wg->hdr_count, guest_string(c, buf));
++    }
++
++    /* Rebind 20 box-free large weapon icons */
++    unsigned base = wg->first_row * WG_COLS;
++    for (unsigned slot = 0; slot < WG_CELLS; ++slot) {
++        unsigned wi = base + slot;
++        bool valid = wi < count;
++        if (wg->cell_go[slot]) guest_invoke2(c, WG_GO_SETACTIVE, wg->cell_go[slot], valid ? 1 : 0);
++        if (!valid) continue;
++        bool is_sel = (wi == wg->selected_idx);
++        float shade = is_sel ? 1.00f : 0.86f;
++        float alpha = is_sel ? 1.00f : 0.94f;
++        wg_set_color(c, wg->cell_icon[slot], shade, shade, shade, alpha);
++        uint64_t item = wg_list_item(list, wi);
++        uint64_t sp = wg_weapon_sprite(c, item);
++        guest_invoke2(c, WG_IMG_SETSPRITE, wg->cell_icon[slot], sp);
++    }
++
++    /* Position player selection frame over active cell */
++    if (wg->cursor_rt) {
++        const float pad = 0.008f, gap_x = 0.004f, gap_y = 0.004f, outset = 0.004f;
++        const float cw = (1.0f - 2.0f * pad - 4.0f * gap_x) / 5.0f;
++        const float ch = (1.0f - 2.0f * pad - 3.0f * gap_y) / 4.0f;
++        unsigned vis_r = sel_row - wg->first_row;
++        unsigned col = wg->selected_idx % WG_COLS;
++        float x0 = pad + (float)col * (cw + gap_x) - outset;
++        float x1 = x0 + cw + 2.0f * outset;
++        float y1 = 1.0f - pad - (float)vis_r * (ch + gap_y) + outset;
++        float y0 = y1 - ch - 2.0f * outset;
++        wg_set_rect(c, wg->cursor_rt, x0, y0, x1, y1);
++    }
++
++    /* Update minimalist scrollbar thumb */
++    if (wg->thumb_rt) {
++        float h = (total_rows > WG_ROWS) ? ((float)WG_ROWS / (float)total_rows) : 1.0f;
++        if (h < 0.09f) h = 0.09f;
++        float frac = max_first ? ((float)wg->first_row / (float)max_first) : 0.0f;
++        float y1 = 1.0f - frac * (1.0f - h);
++        float y0 = y1 - h;
++        wg_set_rect(c, wg->thumb_rt, 0.0f, y0, 1.0f, y1);
++    }
++}
++
++static void wg_step(Cpu *c, unsigned player, int delta) {
++    SparringWeaponGrid *wg = &g_wg[player];
++    uint64_t box = wg_phase_box(g_wg_char_module, player);
++    uint64_t pw = wg_phase_at(box, 0);
++    if (!wg->visible || !pw) return;
++    unsigned count = wg_list_count(LD64(pw + 0x68ULL));
++    if (!count) return;
++
++    int cur = (int)wg->selected_idx;
++    int next = cur;
++    if (delta == -1) {
++        next = (cur > 0) ? (cur - 1) : (int)(count - 1u);
++    } else if (delta == 1) {
++        next = (cur + 1 < (int)count) ? (cur + 1) : 0;
++    } else if (delta == -(int)WG_COLS) {
++        if (cur >= (int)WG_COLS) next = cur - (int)WG_COLS;
++        else {
++            unsigned last_row = (count - 1u) / WG_COLS;
++            int cand = (int)(last_row * WG_COLS + (unsigned)cur);
++            next = (cand < (int)count) ? cand : (int)(count - 1u);
++        }
++    } else if (delta == (int)WG_COLS) {
++        if (cur + (int)WG_COLS < (int)count) next = cur + (int)WG_COLS;
++        else {
++            unsigned cur_row = (unsigned)cur / WG_COLS;
++            unsigned last_row = (count - 1u) / WG_COLS;
++            if (cur_row < last_row) next = (int)(count - 1u); /* partial last row clamp */
++            else next = cur % (int)WG_COLS;                   /* wrap to top row */
++        }
++    } else {
++        /* Page jump (-20 / +20) clamped cleanly */
++        next = cur + delta;
++        if (next < 0) next = 0;
++        if (next >= (int)count) next = (int)(count - 1u);
++    }
++
++    if ((unsigned)next != wg->selected_idx) {
++        wg->selected_idx = (unsigned)next;
++        wg_refresh(c, player, pw);
++        guest_invoke2(c, WG_SFX_FOCUS, 0, 0);
++    }
++}
++
++static void wg_sync_visibility(Cpu *c) {
++    if (!g_wg_char_module) return;
++    if (!wg_is_alive(c, g_wg_char_module)) {
++        g_wg_char_module = 0;
++        memset(g_wg, 0, sizeof g_wg);
++        return;
++    }
++    for (unsigned p = 0; p < 2; ++p) {
++        uint64_t box = wg_phase_box(g_wg_char_module, p);
++        uint64_t pw = wg_phase_at(box, 0);
++        bool want = wg_should_show(box);
++        SparringWeaponGrid *wg = &g_wg[p];
++        if (want) {
++            if (!wg->built || !wg_is_alive(c, wg->root_go)) {
++                if (!wg_build(c, p, g_wg_char_module, pw)) continue;
++            }
++            if (!wg->visible) {
++                wg->visible = true;
++                wg->hold_dir = 0;
++                wg->l1_held = wg->r1_held = false;
++                wg->selected_idx = LD32(pw + 0x80ULL);
++                wg_set_vanilla_carousel(c, pw, false);
++                guest_invoke2(c, WG_GO_SETACTIVE, wg->root_go, 1);
++                guest_invoke2(c, WG_TR_SETLASTSIBLING, wg->root_rt, 0);
++                wg_refresh(c, p, pw);
++            } else if (wg->bound_list != LD64(pw + 0x68ULL) || wg->total_count != wg_list_count(LD64(pw + 0x68ULL))) {
++                wg->selected_idx = LD32(pw + 0x80ULL);
++                wg_refresh(c, p, pw);
++            }
++        } else if (wg->visible) {
++            wg->visible = false;
++            wg->hold_dir = 0;
++            wg->l1_held = wg->r1_held = false;
++            if (wg->root_go && wg_is_alive(c, wg->root_go))
++                guest_invoke2(c, WG_GO_SETACTIVE, wg->root_go, 0);
++        }
++    }
++}
++
++static void sparring_weapon_grid_pump(Cpu *c) {
++    if (!g_wg_char_module) return;
++    wg_sync_visibility(c);
++    uint64_t now = plat_now_ns();
++    for (unsigned p = 0; p < 2; ++p) {
++        SparringWeaponGrid *wg = &g_wg[p];
++        if (!wg->visible || !wg->hold_dir) continue;
++        if (now >= wg->hold_next_ns) {
++            wg_step(c, p, wg->hold_dir);
++            wg->hold_next_ns = now + 70000000ULL; /* 70 ms repeat */
++        }
++    }
++}
++
++static unsigned wg_resolve_player(Cpu *c, uint64_t module, uint32_t device_id) {
++    bool two = (guest_invoke2(c, WG_IS_TWO_CTRL, module, 0) & 1u) != 0;
++    if (!two && LD32(module + 0xA0ULL) == 1u) return 1;
++    uint64_t p1 = guest_invoke2(c, WG_GET_P1_CTRL, 0, 0);
++    uint32_t dev0 = p1 ? LD32(p1 + 0x18ULL) : 0;
++    return (device_id == dev0) ? 0u : 1u;
++}
++
++static int wg_dir_of_btn(uint32_t btn) {
++    if (btn == 6u || btn == 10u || btn == 14u) return -(int)WG_COLS; /* Up */
++    if (btn == 7u || btn == 11u || btn == 15u) return +(int)WG_COLS; /* Down */
++    if (btn == 5u || btn == 9u  || btn == 13u) return -1;            /* Left */
++    if (btn == 4u || btn == 8u  || btn == 12u) return +1;            /* Right */
++    return 0;
++}
++
++static void sparring_weapon_grid_free(Cpu *c) {
++    for (unsigned p = 0; p < 2; ++p) {
++        if (g_wg[p].root_go && wg_is_alive(c, g_wg[p].root_go))
++            guest_invoke2(c, WG_OBJ_DESTROY, 0, g_wg[p].root_go);
++        memset(&g_wg[p], 0, sizeof g_wg[p]);
++    }
++    g_wg_char_module = 0;
++}
++
++static int sparring_weapon_grid_hook(Cpu *c, uint64_t site) {
++    switch (site) {
++    case 0x7000E43410ULL: /* CharacterSelectModule.InitContents */
++        g_wg_char_module = c->x[0];
++        memset(g_wg, 0, sizeof g_wg);
++        return 0;
++    case 0x7000E48440ULL: { /* PhaseWeapon.UpdateContent */
++        if (g_wg_in_update_content) return 0;
++        uint64_t pw = c->x[0];
++        g_wg_in_update_content = true;
++        Cpu saved = *c;
++        guest_call(c, site);
++        *c = saved;
++        g_wg_in_update_content = false;
++        for (unsigned p = 0; p < 2; ++p) {
++            if (g_wg[p].visible && g_wg[p].bound_pw == pw) {
++                g_wg[p].selected_idx = LD32(pw + 0x80ULL);
++                wg_set_vanilla_carousel(c, pw, false);
++                wg_refresh(c, p, pw);
++            }
++        }
++        return 1;
++    }
++    case 0x7000E44AA0ULL: { /* CharacterSelectModule.OnControlDown(this, ctrlType, devId, btn) */
++        uint64_t module = c->x[0];
++        g_wg_char_module = module;
++        wg_sync_visibility(c);
++        unsigned p = wg_resolve_player(c, module, (uint32_t)c->x[2]);
++        SparringWeaponGrid *wg = &g_wg[p];
++        if (!wg->visible) return -1;
++        uint32_t btn = (uint32_t)c->x[3];
++        int dir = wg_dir_of_btn(btn);
++        if (dir != 0) {
++            wg_step(c, p, dir);
++            wg->hold_dir = dir;
++            wg->hold_next_ns = plat_now_ns() + 260000000ULL; /* 260 ms initial repeat delay */
++            return 1;
++        }
++        if (btn == 0x13u || btn == 0x15u) { /* L1 / R1 */
++            if (btn == 0x13u) wg->l1_held = true;
++            else wg->r1_held = true;
++            uint64_t pw = wg_phase_at(wg_phase_box(module, p), 0);
++            if (wg->l1_held && wg->r1_held && pw) {
++                wg->selected_idx = 0;
++                wg_refresh(c, p, pw);
++                guest_invoke2(c, WG_SFX_FOCUS, 0, 0);
++            } else {
++                wg_step(c, p, btn == 0x13u ? -(int)WG_CELLS : +(int)WG_CELLS);
++            }
++            return 1;
++        }
++        if (btn == 0u || btn == 1u) return 1; /* Handled on button-up */
++        return -1;
++    }
++    case 0x7000E44DF0ULL: { /* CharacterSelectModule.OnControlUp(this, ctrlType, devId, btn) */
++        uint64_t module = c->x[0];
++        unsigned p = wg_resolve_player(c, module, (uint32_t)c->x[2]);
++        SparringWeaponGrid *wg = &g_wg[p];
++        if (!wg->visible) return -1;
++        uint32_t btn = (uint32_t)c->x[3];
++        int dir = wg_dir_of_btn(btn);
++        if (dir != 0) {
++            if (wg->hold_dir == dir) wg->hold_dir = 0;
++            return 1;
++        }
++        if (btn == 0x13u || btn == 0x15u) {
++            if (btn == 0x13u) wg->l1_held = false;
++            else wg->r1_held = false;
++            return 1;
++        }
++        if (btn == 0u || btn == 1u) { /* Cross or Circle: lock weapon & close back to Character */
++            uint64_t box = wg_phase_box(module, p);
++            if (box && !g_wg_in_show_phase) {
++                g_wg_in_show_phase = true;
++                guest_invoke2(c, WG_SHOW_PHASE, box, 2);
++                g_wg_in_show_phase = false;
++                wg_sync_visibility(c);
++            }
++            return 1;
++        }
++        return -1;
++    }
++    default: return -1;
++    }
++}
 diff --git a/runtime/ipc.c b/runtime/ipc.c
 index c1b938b..8d9b322 100644
 --- a/runtime/ipc.c
@@ -117,21 +2458,25 @@ index 9d8beb2..0ce651f 100644
  #else
  #define SERVICE_SECTION SF2C_IPC_S_SVC_M_CE49  // between the .svc$a / .svc$z markers in runtime/ipc.c
 diff --git a/runtime/kernel.c b/runtime/kernel.c
-index 20735bf..58a1d47 100644
+index 20735bf..0ab9c92 100644
 --- a/runtime/kernel.c
 +++ b/runtime/kernel.c
-@@ -9,6 +9,10 @@
+@@ -9,6 +9,14 @@
  
  #include "hle.h"
  #include "kernel.h"
 +#ifdef __ORBIS__
 +static uint32_t sf2_ps4_arc4random(void) { uint32_t v = 0; if (getentropy(&v, sizeof v) != 0) v = (uint32_t)rand(); return v; }
 +#define arc4random sf2_ps4_arc4random
++extern bool sf2_ps4_try_commit(uint64_t addr, uint64_t size);
++#define TRY_MAP(a, n) sf2_ps4_try_commit((a), (n))
++#else
++#define TRY_MAP(a, n) (plat_commit((a), (n)), true)
 +#endif
  #ifdef _WIN32
  #include "platform/windows_threads.h"
  #endif
-@@ -259,9 +263,14 @@ static void thread_start(KThread *t) {
+@@ -259,9 +267,14 @@ static void thread_start(KThread *t) {
  #else
      pthread_attr_t attr;
      pthread_attr_init(&attr);
@@ -147,39 +2492,81 @@ index 20735bf..58a1d47 100644
      pthread_attr_destroy(&attr);
  #endif
  }
-@@ -698,11 +707,15 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
+@@ -681,6 +694,13 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
+     case SF2C_KERNEL_N_0X01_B51C: {  // SetHeapSize
+         uint64_t size = x[1];
+         uint64_t capacity = backend_guest_heap_capacity();
++#ifdef __ORBIS__
++        {
++            extern void ps4_boot_tracef(const char *fmt, ...);
++            ps4_boot_tracef("sf2/kernel: SetHeapSize req=%llu MiB cap=%llu MiB",
++                            (unsigned long long)(size >> 20), (unsigned long long)(capacity >> 20));
++        }
++#endif
+         LOG(SF2C_KERNEL_S_KERNEL_SETHEAPSIZE_SIZE_LLX__91EC, size, capacity);
+         if (size > capacity) { x[0] = R_OUT_OF_RESOURCE; break; }
+         uint64_t previous_size = heap_size;
+@@ -690,6 +710,13 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
+             // This avoids importing live anonymous memory through AMD's HMM path.
+             backend_guest_heap_prepare();
+         }
++#ifdef __ORBIS__
++        if (size && !TRY_MAP(HEAP_BASE, size)) {
++            heap_size = previous_size;
++            x[0] = R_OUT_OF_RESOURCE;
++            break;
++        }
++#endif
+         region_remove(HEAP_BASE);
+         if (size) region_add(HEAP_BASE, size, SF2C_KERNEL_N_5_EF2D, SF2C_KERNEL_N_3_4E07);
+         x[0] = R_OK;
+@@ -698,13 +725,20 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
      }
      case SF2C_KERNEL_N_0X02_E6BD: case SF2C_KERNEL_N_0X03_9D1B: x[0] = R_OK; break;  // SetMemoryPermission / SetMemoryAttribute
      case SF2C_KERNEL_N_0X04_B03A:  // MapMemory(dst, src, size): src is inaccessible while mapped, so copying is equivalent
-+        plat_commit(x[0], x[SF2C_KERNEL_N_2_D473]);
-+        plat_commit(x[1], x[SF2C_KERNEL_N_2_D473]);
++        if (!TRY_MAP(x[0], x[SF2C_KERNEL_N_2_D473])) { x[0] = R_OUT_OF_RESOURCE; break; }
++        if (!TRY_MAP(x[1], x[SF2C_KERNEL_N_2_D473])) { x[0] = R_OUT_OF_RESOURCE; break; }
          memcpy((void *)x[0], (void *)x[1], x[SF2C_KERNEL_N_2_D473]);
          region_add(x[0], x[SF2C_KERNEL_N_2_D473], SF2C_KERNEL_N_0XB_CCDE, SF2C_KERNEL_N_3_4E07);
          x[0] = R_OK;
          break;
      case SF2C_KERNEL_N_0X05_4ED3:  // UnmapMemory(dst, src, size): copy back
-+        plat_commit(x[1], x[SF2C_KERNEL_N_2_D473]);
-+        plat_commit(x[0], x[SF2C_KERNEL_N_2_D473]);
++        if (!TRY_MAP(x[1], x[SF2C_KERNEL_N_2_D473])) { x[0] = R_OUT_OF_RESOURCE; break; }
++        if (!TRY_MAP(x[0], x[SF2C_KERNEL_N_2_D473])) { x[0] = R_OUT_OF_RESOURCE; break; }
          memcpy((void *)x[1], (void *)x[0], x[SF2C_KERNEL_N_2_D473]);
          region_remove(x[0]);
++#ifdef __ORBIS__
++        plat_decommit(x[0], x[SF2C_KERNEL_N_2_D473]);
++#endif
          x[0] = R_OK;
-@@ -782,6 +795,7 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
+         break;
+     case SF2C_KERNEL_N_0X06_9AE3:  // QueryMemory(out_info, _, addr)
+@@ -782,6 +816,7 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
          KObject *o = handle_get((uint32_t)x[0]);
          if (!o || o->type != KOBJ_SHMEM) { x[0] = R_INVALID_HANDLE; break; }
          KSharedMem *s = (KSharedMem *)o;
-+        plat_commit(x[1], x[SF2C_KERNEL_N_2_D473]);
++        if (!TRY_MAP(x[1], x[SF2C_KERNEL_N_2_D473])) { x[0] = R_OUT_OF_RESOURCE; break; }
          memset((void *)x[1], 0, x[SF2C_KERNEL_N_2_D473]);
          s->guest_addr = x[1];  // HLE services write straight into the guest's mapping
          region_add(x[1], x[SF2C_KERNEL_N_2_D473], SF2C_KERNEL_N_6_E7F6, SF2C_KERNEL_N_3_4E07);
-@@ -896,6 +910,7 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
+@@ -896,12 +931,16 @@ static void svc_impl(Cpu *c, uint32_t imm, uint64_t pc) {
          break;
      }
      case SF2C_KERNEL_N_0X2C_8A63:  // MapPhysicalMemory(addr, size)
-+        plat_commit(x[0], x[1]);
++        if (!TRY_MAP(x[0], x[1])) { x[0] = R_OUT_OF_RESOURCE; break; }
          memset((void *)x[0], 0, x[1]);
          region_add(x[0], x[1], SF2C_KERNEL_N_0X7_ECB4, SF2C_KERNEL_N_3_4E07);
          x[0] = R_OK;
-@@ -1013,6 +1028,10 @@ static void spy_handler(int sig, siginfo_t *si, void *uctx) {
+         break;
+     case SF2C_KERNEL_N_0X2D_A7B5:  // UnmapPhysicalMemory
+         region_remove(x[0]);
++#ifdef __ORBIS__
++        plat_decommit(x[0], x[1]);
++#endif
+         x[0] = R_OK;
+         break;
+     case SF2C_KERNEL_N_0X32_8B2B:  // SetThreadActivity(handle, activity)
+@@ -1013,6 +1052,10 @@ static void spy_handler(int sig, siginfo_t *si, void *uctx) {
          t->spy_rip = uc->uc_mcontext.pc;
          t->spy_rsp = uc->uc_mcontext.sp;
          t->spy_rbp = uc->uc_mcontext.regs[SF2C_KERNEL_N_29_3513];
@@ -296,6 +2683,27 @@ index 7d03685..a4f9acc 100644
 +    symhash_build();
      for (int i = 0; i < g_nmodules; i++) relocate(&g_modules[i]);
  }
+diff --git a/runtime/main.c b/runtime/main.c
+index 0fc8f57..6f32ee6 100644
+--- a/runtime/main.c
++++ b/runtime/main.c
+@@ -76,9 +76,16 @@ static KThread *boot(const char *root) {
+ 
+     loader_load(exefs);
+     LOG(SF2C_MAIN_S_STARTUP_GUEST_MODULES_LOADED_53F3, (plat_now_ns() - started) / SF2C_MAIN_N_1000000_6CCE);
++#ifdef __ORBIS__
++    extern void ps4_boot_splash_set_stage(uint32_t min_permille);
++    ps4_boot_splash_set_stage(140u);
++#endif
+     kernel_init();
+     dispatch_init();
+     LOG(SF2C_MAIN_S_STARTUP_KERNEL_AND_DISPATCH__D685, (plat_now_ns() - started) / SF2C_MAIN_N_1000000_6CCE);
++#ifdef __ORBIS__
++    ps4_boot_splash_set_stage(180u);
++#endif
+     watch_arm();  // Optional address watch for debugging, without changing guest behavior.
+ 
+     uint32_t stack_size = SF2C_MAIN_N_0X100000_0A2A;
 diff --git a/runtime/nvn/objects.c b/runtime/nvn/objects.c
 index 8a3e69b..a53dcb2 100644
 --- a/runtime/nvn/objects.c
@@ -330,11 +2738,309 @@ index 8a3e69b..a53dcb2 100644
      LOG(SF2C_OBJECTS_S_NVN_SET_SHADERS_RESULT_P_P_S_FA00, p, p->stage_mask);
      RET(1);
  }
+diff --git a/runtime/nvn/shader_prep.c b/runtime/nvn/shader_prep.c
+index 8f18afe..939380c 100644
+--- a/runtime/nvn/shader_prep.c
++++ b/runtime/nvn/shader_prep.c
+@@ -296,7 +296,11 @@ bool shader_cache_tag_ok(const char *tag_path, const char *tag) {
+ bool shader_cache_write(const char *path, const void *data, size_t n) {
+     char tmp[SF2C_SHADER_PREP_N_1100_AB98];
+     snprintf(tmp, sizeof tmp, SF2C_SHADER_PREP_S_S_TMP_A54A, path);
++#ifdef __ORBIS__
++    mkdir(SF2C_SHADER_PREP_S_CACHE_C87A, 0777);
++#else
+     mkdir(SF2C_SHADER_PREP_S_CACHE_C87A, SF2C_SHADER_PREP_N_0755_64A5);
++#endif
+     FILE *f = fopen(tmp, SF2C_SHADER_PREP_S_WB_3D6A);
+     if (!f) return false;
+     bool ok = fwrite(data, 1, n, f) == n;
+diff --git a/runtime/nvn/shader_seen.c b/runtime/nvn/shader_seen.c
+index 886d411..830a1d1 100644
+--- a/runtime/nvn/shader_seen.c
++++ b/runtime/nvn/shader_seen.c
+@@ -124,7 +124,11 @@ static void write_batch(void) {  // (f_lock held) everything queued -> the file
+         uint64_t h = line_hash(tab[i], strlen(tab[i]));
+         if (file_n < SEEN_MAX && !hs_has(&known, h)) {
+             if (!f) {
++#ifdef __ORBIS__
++                mkdir(SF2C_SHADER_SEEN_S_CACHE_C87A, 0777);
++#else
+                 mkdir(SF2C_SHADER_SEEN_S_CACHE_C87A, SF2C_SHADER_SEEN_N_0755_64A5);
++#endif
+                 f = fopen(SEEN_FILE, SF2C_SHADER_SEEN_S_AB_782B);
+             }
+             if (f && fprintf(f, SF2C_SHADER_SEEN_S_S_N_1F0E, tab[i]) > 0) { hs_add(&known, h); file_n++; }
+diff --git a/runtime/nvn/tegra.c b/runtime/nvn/tegra.c
+index acb48f1..cf0ac67 100644
+--- a/runtime/nvn/tegra.c
++++ b/runtime/nvn/tegra.c
+@@ -151,9 +151,15 @@ void tegra_swizzle_region(const uint8_t *src, uint8_t *dst,
+             const uint8_t *src_row = src + ((uint64_t)z * rh + y) * src_row_bytes;
+             uint32_t dst_y = yoff + y;
+             uint32_t dst_z = zoff + z;
+-            for (uint32_t x = 0; x < src_row_bytes; x++) {
+-                uint64_t o = gob_offset((xoff * bpb) + x, dst_y, dst_z, width_gobs, bh_log2, bd_log2, blocks_rows);
+-                dst[o] = src_row[x];
++            uint32_t dst_xb = xoff * bpb;
++            for (uint32_t x = 0; x < src_row_bytes; ) {
++                uint32_t cur = dst_xb + x;
++                uint32_t rem_sec = 16u - (cur & 15u);
++                uint32_t rem_row = src_row_bytes - x;
++                uint32_t n = rem_row < rem_sec ? rem_row : rem_sec;
++                uint64_t o = gob_offset(cur, dst_y, dst_z, width_gobs, bh_log2, bd_log2, blocks_rows);
++                memcpy(dst + o, src_row + x, n);
++                x += n;
+             }
+         }
+     }
+diff --git a/runtime/nvn/tex_hash.h b/runtime/nvn/tex_hash.h
+index 98d654d..55cf3f4 100644
+--- a/runtime/nvn/tex_hash.h
++++ b/runtime/nvn/tex_hash.h
+@@ -39,7 +39,11 @@ static inline uint64_t tex_hash_full(const uint8_t *p, uint64_t n) {
+ 
+ static inline uint64_t tex_hash_sample(const uint8_t *p, uint64_t n) {
+     if (n <= SF2C_TEX_HASH_N_65536_0F25) return tex_hash_full(p, n);
++#ifdef __ORBIS__
++    uint64_t step = n / 512u;  // 512 strided samples = 8x fewer Jaguar L1/L2 cache misses
++#else
+     uint64_t step = n / SF2C_TEX_HASH_N_4096_8B92;  // (>= 16 here)
++#endif
+     uint64_t a = SF2C_TEX_HASH_N_1469598103934665603ULL_7B90 ^ n, b = SF2C_TEX_HASH_N_0XC2B2AE3D27D4EB4FULL_ACE8, c = SF2C_TEX_HASH_N_0X165667B19E3779F9ULL_99AC, d = SF2C_TEX_HASH_N_0X27D4EB2F165667C5ULL_8690;
+     uint64_t i = 0;
+     for (; i + SF2C_TEX_HASH_N_3_4E07 * step + SF2C_TEX_HASH_N_8_2C62 <= n; i += SF2C_TEX_HASH_N_4_4B22 * step) {
+diff --git a/runtime/nvn/vulkan/device.c b/runtime/nvn/vulkan/device.c
+index b2b6dfe..aaf2b24 100644
+--- a/runtime/nvn/vulkan/device.c
++++ b/runtime/nvn/vulkan/device.c
+@@ -118,14 +118,27 @@ static bool lazy_heap_predicted(bool budget_ext, bool *probe) {
+     return true;
+ }
+ 
+-#ifdef __linux__
++#if defined(__linux__) || defined(__ORBIS__)
++extern uint64_t backend_guest_heap_capacity(void);
+ static uint64_t managed_heap_size(const VkPhysicalDeviceMemoryProperties *mp, bool small) {
++#ifdef __ORBIS__
++    (void)small;
++    uint64_t want = backend_guest_heap_capacity();
++    uint64_t best = 0;
++    for (uint32_t i = 0; i < mp->memoryTypeCount; i++)
++        if ((mp->memoryTypes[i].propertyFlags & VK_MANAGED_HEAP_FLAGS) == VK_MANAGED_HEAP_FLAGS) {
++            uint64_t hs = mp->memoryHeaps[mp->memoryTypes[i].heapIndex].size;
++            if (hs > best) best = hs;
++        }
++    return best && best < want ? best : want;
++#else
+     if (!small)
+         for (uint32_t i = 0; i < mp->memoryTypeCount; i++)
+             if ((mp->memoryTypes[i].propertyFlags & VK_MANAGED_HEAP_FLAGS) == VK_MANAGED_HEAP_FLAGS &&
+                 mp->memoryHeaps[mp->memoryTypes[i].heapIndex].size >= HEAP_MAX)
+                 return HEAP_MAX;
+     return VK_MANAGED_HEAP_SMALL;
++#endif
+ }
+ #endif
+ static atomic_bool ui_ready;
+@@ -323,10 +336,14 @@ static void pipeline_cache_tag(char *out, size_t n) {
+     shader_cache_tag(out, n, gpu);
+ }
+ 
+-static void *pipeline_cache_saver(void *a) {  // every 3 minutes, when it grew
++static void *pipeline_cache_saver(void *a) {  // every 3 minutes (20s on PS4), when it grew
+     (void)a;
+     for (;;) {
++#ifdef __ORBIS__
++        SDL_Delay(20000);
++#else
+         SDL_Delay(SF2C_DEVICE_N_180000_C3C8);
++#endif
+         if (rq_stopping()) break;  // (quitting: backend_quit saves it)
+         vk_pipeline_cache_save();
+     }
+@@ -354,7 +371,7 @@ static void create_device(void) {
+     if (heap_mode && !small_heap && !g_vk.staged_heap)
+         FATAL(SF2C_DEVICE_S_INVALID_SF2RECOMP_VK_GUEST_HE_BCE7, heap_mode);
+     const char *managed = getenv(SF2C_DEVICE_S_SF2RECOMP_VK_MANAGED_HEAP_29F9);
+-#ifdef __linux__
++#if defined(__linux__) || defined(__ORBIS__)
+     g_vk.managed_heap = managed ? atoi(managed) != 0 : strstr(g_vk.props.deviceName, SF2C_DEVICE_S_RADV_6945) != NULL;
+     g_vk.managed_heap = small_heap || g_vk.managed_heap;
+ #else
+@@ -381,21 +398,21 @@ static void create_device(void) {
+ #ifdef VK_EXT_extended_dynamic_state3
+     bool eds3_ext = has_ext(ep, ne, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
+ #endif
+-#ifdef __linux__
++#if defined(__linux__) || defined(__ORBIS__)
+     // the guest heap as driver memory mapped at HEAP_BASE (exec.c backend_guest_heap_prepare)
+     if (g_vk.managed_heap) {
+         VkPhysicalDeviceMemoryProperties mp;
+         vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &mp);
+         g_vk.managed_heap_size = managed_heap_size(&mp, small_heap);
+     }
++#ifdef __linux__
+     g_vk.dmabuf = !g_vk.staged_heap && has_ext(ep, ne, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
+                   has_ext(ep, ne, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+     if (g_vk.dmabuf) {
+         ext[n_ext++] = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
+         ext[n_ext++] = VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME;
+     }
+-    // ... mapped there by the driver itself (its own DRM file, as every vkMapMemory), not through the dma-buf (issue #92)
+-    // (older Vulkan headers, e.g. a distro's, lack it: then the dma-buf mapping only)
++#endif
+ #ifdef VK_EXT_map_memory_placed
+     bool placed_ext = !g_vk.staged_heap && has_ext(ep, ne, VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME) &&
+                       has_ext(ep, ne, VK_KHR_MAP_MEMORY_2_EXTENSION_NAME);
+@@ -406,7 +423,7 @@ static void create_device(void) {
+     // features the backend relies on (all present on current desktop drivers)
+     VkPhysicalDeviceVulkan12Features have12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+     VkPhysicalDeviceFeatures2 have = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &have12};
+-#if defined(__linux__) && defined(VK_EXT_map_memory_placed)
++#if (defined(__linux__) || defined(__ORBIS__)) && defined(VK_EXT_map_memory_placed)
+     VkPhysicalDeviceMapMemoryPlacedFeaturesEXT have_placed = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT};
+     if (placed_ext) have12.pNext = &have_placed;
+ #endif
+@@ -488,7 +505,7 @@ static void create_device(void) {
+ #else
+     if (getenv(SF2C_DEVICE_S_SF2RECOMP_VK_GPL_PROBE_6BED) && atoi(getenv(SF2C_DEVICE_S_SF2RECOMP_VK_GPL_PROBE_6BED))) LOG(SF2C_DEVICE_S_GPL_PROBE_THIS_BUILD_S_VULKA_3E51);
+ #endif
+-#if defined(__linux__) && defined(VK_EXT_map_memory_placed)
++#if (defined(__linux__) || defined(__ORBIS__)) && defined(VK_EXT_map_memory_placed)
+     have12.pNext = NULL;
+     g_vk.map_placed = placed_ext && have_placed.memoryMapPlaced;
+     g_vk.unmap_reserve = g_vk.map_placed && have_placed.memoryUnmapReserve;
+@@ -524,7 +541,7 @@ static void create_device(void) {
+     VkPhysicalDeviceFaultFeaturesEXT ff = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT, .deviceFault = VK_TRUE,
+                                            .pNext = &f11};
+     VkPhysicalDeviceFeatures2 f = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = fault ? (void *)&ff : (void *)&f11};
+-#if defined(__linux__) && defined(VK_EXT_map_memory_placed)
++#if (defined(__linux__) || defined(__ORBIS__)) && defined(VK_EXT_map_memory_placed)
+     VkPhysicalDeviceMapMemoryPlacedFeaturesEXT placed = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT,
+                                                          .memoryMapPlaced = VK_TRUE, .memoryUnmapReserve = g_vk.unmap_reserve,
+                                                          .pNext = f.pNext};
+@@ -1039,6 +1056,14 @@ void backend_present_now(NvnTexture *t, uint64_t frame, bool advance) {
+     if (pp_on) pp_t = SDL_GetTicksNS();
+     TexBackend *b = t ? vk_tex(t, true) : NULL;
+     if (b) b->presented = true;
++#ifdef __ORBIS__
++    extern bool ps4_boot_splash_active(void);
++    extern void ps4_boot_splash_note_game_frame(uint64_t frame, uint64_t total_draws);
++    extern void ps4_boot_splash_free(void);
++    extern NvnTexture *renderer_boot_splash_texture(void);
++    extern uint64_t vk_total_draws(void);
++    if (advance && t != NULL) ps4_boot_splash_note_game_frame(frame, vk_total_draws());
++#endif
+     TexBackend *movie_b = NULL;
+     bool first_movie_frame = false;
+     if (movie_overlay_active()) {
+@@ -1046,6 +1071,14 @@ void backend_present_now(NvnTexture *t, uint64_t frame, bool advance) {
+         NvnTexture *movie = renderer_movie_texture();
+         movie_b = vk_tex(movie, true);  // consume the latest NV12 frame before submitting its conversion
+     }
++#ifdef __ORBIS__
++    else if (ps4_boot_splash_active()) {
++        NvnTexture *splash = renderer_boot_splash_texture();
++        if (splash) movie_b = vk_tex(splash, true);
++    } else {
++        ps4_boot_splash_free();
++    }
++#endif
+     vk_end_pass();
+     // the frame's work goes to the GPU now, in a submission of its own: it starts while we wait for the window's image.
+     // Its GPU time is counted, and the window image's submission's from after its wait (exec.c gpu_timer_add)
+@@ -1255,7 +1288,15 @@ void backend_present(NvnTexture *t) {
+ // and has not issued a game present yet (or is temporarily stalled between presents).
+ static void backend_movie_present(bool dismissed) {
+     static bool was_active, reveal_pending;
++#ifdef __ORBIS__
++    extern bool ps4_boot_splash_active(void);
++    static uint64_t last_splash_ns;
++    bool movie_on = movie_overlay_active();
++    bool splash_on = !movie_on && ps4_boot_splash_active();
++    bool active = movie_on || splash_on;
++#else
+     bool active = movie_overlay_active();
++#endif
+     if ((was_active && !active) || dismissed) reveal_pending = true;
+     was_active = active;
+     // With the render queue disabled, backend calls belong to the guest's graphics thread.
+@@ -1270,6 +1311,13 @@ static void backend_movie_present(bool dismissed) {
+     }
+     reveal_pending = false;
+     uint64_t now = SDL_GetTicksNS();
++#ifdef __ORBIS__
++    if (splash_on) {
++        if (last_splash_ns && now - last_splash_ns < 100000000ULL) return;
++        if (rq_try_present(NULL, frame)) last_splash_ns = now;
++        return;
++    }
++#endif
+     uint64_t last = atomic_load(&last_game_present_ns);
+     if (last && now - last < SF2C_DEVICE_N_50000000ULL_F253) return;
+     (void)rq_try_present(NULL, frame);
 diff --git a/runtime/nvn/vulkan/exec.c b/runtime/nvn/vulkan/exec.c
-index 587f73d..2df06e7 100644
+index 587f73d..75385bb 100644
 --- a/runtime/nvn/vulkan/exec.c
 +++ b/runtime/nvn/vulkan/exec.c
-@@ -3846,7 +3846,19 @@ static const char *heap_tracking_reason(void) {  // (overlap_on: why there is no
+@@ -1276,6 +1276,10 @@ const char *renderer_stats(void) {
+     return stats_text;
+ }
+ 
++uint64_t vk_total_draws(void) {
++    return stat_draws;
++}
++
+ static void st_defaults(void) {
+     memset(&st, 0, sizeof st);
+     for (int i = 0; i < SF2C_EXEC_N_16_B17E; i++) {
+@@ -3645,7 +3649,7 @@ static bool gmem_import(uint64_t size) {
+ // the whole heap was a userptr import again.
+ // Default on for RADV; SF2RECOMP_VK_HEAP_DMABUF=0 off, =1 on any Linux driver with dma-buf export or placed maps.
+ // SF2RECOMP_VK_HEAP_PLACED=0: the dma-buf mapping even where placed maps exist (tests).
+-#ifdef __linux__
++#if defined(__linux__) || defined(__ORBIS__)
+ static bool gmem_dmabuf;  // the heap is the driver's memory mapped at HEAP_BASE
+ static bool gmem_placed;  // ... by the driver (vkMapMemory2KHR, placed): unmapped through it at a reboot
+ 
+@@ -3772,8 +3776,19 @@ static bool guest_heap_dmabuf(uint64_t size) {
+             return false;
+         }
+         gmem_placed = true;
++#ifdef __ORBIS__
++        extern void ps4_boot_tracef(const char *fmt, ...);
++        plat_mark_external_mapped(HEAP_BASE, size);
++        ps4_boot_tracef("sf2/vk: placed managed heap OK (%llu MiB at 0x%llx)",
++                        (unsigned long long)(size >> 20), (unsigned long long)HEAP_BASE);
++#endif
+         goto mapped;
+     }
++#ifndef __linux__
++    vkDestroyBuffer(g_vk.dev, buf, NULL);
++    vkFreeMemory(g_vk.dev, mem, NULL);
++    return false;
++#else
+     PFN_vkGetMemoryFdKHR get_fd = (PFN_vkGetMemoryFdKHR)vkGetDeviceProcAddr(g_vk.dev, SF2C_EXEC_S_VKGETMEMORYFDKHR_1FD4);
+     VkMemoryGetFdInfoKHR fi = {.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, .memory = mem,
+                                .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
+@@ -3801,6 +3816,7 @@ static bool guest_heap_dmabuf(uint64_t size) {
+         vkFreeMemory(g_vk.dev, mem, NULL);
+         return false;
+     }
++#endif
+ mapped:;
+     // the game expects a zeroed heap; the kernel hands out zeroed pages, but 8 spread pages are checked to be sure
+     static const uint8_t zero_page[SF2C_EXEC_N_4096_8B92];
+@@ -3835,7 +3851,7 @@ static bool gmem_userptr;  // the heap is imported by host pointer: userptr (ver
+ static bool heap_is_userptr(void) { return gmem_userptr; }  // (the storage write watch: off over a userptr import)
+ static const char *heap_tracking_reason(void) {  // (overlap_on: why there is no page write tracking here)
+     if (gmem_userptr) return SF2C_EXEC_S_THE_GUEST_HEAP_IS_A_USERPTR__4476;
+-#ifdef __linux__
++#if defined(__linux__) || defined(__ORBIS__)
+     if (gmem_dmabuf) return SF2C_EXEC_S_THE_GUEST_HEAP_IS_DRIVER_MEM_4D5E;
+     return SF2C_EXEC_S_NO_USERFAULTFD_WRITE_TRACKIN_3E1F;
+ #else
+@@ -3846,24 +3862,48 @@ static const char *heap_tracking_reason(void) {  // (overlap_on: why there is no
  static bool heap_whole_userptr(void) { return gmem_userptr && !gc_lazy && g_vk.props.vendorID == SF2C_EXEC_N_0X1002_D106; }
  
  uint64_t backend_guest_heap_capacity(void) {
@@ -342,7 +3048,7 @@ index 587f73d..2df06e7 100644
 +    static uint64_t cap;
 +    if (!cap) {
 +        const char *e = getenv("SF2RECOMP_PS4_HEAP_MB");
-+        uint64_t mb = (e && *e) ? strtoull(e, NULL, 10) : 2048ull;
++        uint64_t mb = (e && *e) ? strtoull(e, NULL, 10) : 2304ull;
 +        if (mb < 256ull) mb = 256ull;
 +        if (mb > (HEAP_MAX >> 20)) mb = (HEAP_MAX >> 20);
 +        cap = mb << 20;
@@ -354,41 +3060,173 @@ index 587f73d..2df06e7 100644
  }
  
  void backend_guest_heap_prepare(void) {
+     gmem_userptr = false;
+     if (g_vk.staged_heap) return;
+-#ifdef __linux__
++#if defined(__linux__) || defined(__ORBIS__)
+     guest_heap_dmabuf(backend_guest_heap_capacity());
+-    if (g_vk.managed_heap && !gmem_dmabuf)
++    if (g_vk.managed_heap && !gmem_dmabuf) {
++#ifdef __ORBIS__
++        extern void ps4_boot_tracef(const char *fmt, ...);
++        ps4_boot_tracef("sf2/vk: placed heap %llu MiB unavailable -> fallback staged_heap",
++                        (unsigned long long)(backend_guest_heap_capacity() >> 20));
++        LOG("[vk-ps4] placed managed heap unavailable; falling back cleanly to staged heap\n");
++        g_vk.managed_heap = false;
++        g_vk.staged_heap = true;
++        return;
++#else
+         FATAL(SF2C_EXEC_S_CANNOT_ALLOCATE_MAP_THE_DRIV_1484
+               SF2C_EXEC_S_USE_TOOLS_RUN_LINUX_SH_SOFTW_6D0D);
++#endif
++    }
+ #endif
+     if (!g_vk.dev) return;
+     gmem_chunk_shift();  // (the chunk / lazy decision, before the first draw binds anything)
+-#ifdef __linux__
+-    // driver memory: write tracking can't watch that mapping (its queries over the heap would fail; PAGEMAP_SCAN
+-    // refuses a range without userfaultfd write protection), so it's off there too
++#if defined(__linux__) || defined(__ORBIS__)
++    // driver memory: write tracking can't watch that mapping
+     if (gmem_dmabuf) { plat_write_tracking_off(SF2C_EXEC_S_THE_GUEST_HEAP_IS_DRIVER_MEM_6720); return; }
++#endif
++#ifdef __linux__
+     if (!g_vk.host_import || getenv(SF2C_EXEC_S_SF2RECOMP_VK_NO_GMEM_2D48) || g_vk.props.vendorID == SF2C_EXEC_N_0X10DE_112D) return;
+     gmem_userptr = true;
+     plat_write_tracking_off(gc_lazy ? SF2C_EXEC_S_THE_GUEST_HEAP_IS_IMPORTED_I_A089 : SF2C_EXEC_S_THE_GUEST_HEAP_IS_A_USERPTR__E393);
+@@ -3953,7 +3993,11 @@ static void gc_remembered_load(void) {
+     if (n) LOG(SF2C_EXEC_S_VK_GUEST_HEAP_D_CHUNKS_SHADE_E494, n);
+ }
+ static void gc_remembered_save(void) {
++#ifdef __ORBIS__
++    mkdir(SF2C_EXEC_S_CACHE_C87A, 0777);
++#else
+     mkdir(SF2C_EXEC_S_CACHE_C87A, SF2C_EXEC_N_0755_64A5);
++#endif
+     FILE *f = fopen(SF2C_EXEC_S_CACHE_GMEM_CHUNKS_TXT_TMP_C322, SF2C_EXEC_S_W_7265);
+     if (!f) return;
+     for (int k = 0; k < gc_n; k++)
+@@ -4728,7 +4772,7 @@ void vk_exec_reset(void) {
+     memset(geometry_cache, 0, sizeof geometry_cache);
+     geometry_cache_bytes = 0;
+     if (gmem_buf) {
+-#ifdef __linux__
++#if defined(__linux__) || defined(__ORBIS__)
+         bool driver_heap = gmem_dmabuf;
+         heap_unmap_placed();
+         // Drop the dma-buf CPU mapping before freeing its Vulkan allocation, too (not just placed maps).
+@@ -4738,7 +4782,7 @@ void vk_exec_reset(void) {
+         vkFreeMemory(g_vk.dev, gmem_mem, NULL);
+         gmem_buf = VK_NULL_HANDLE;
+         gmem_mem = VK_NULL_HANDLE;
+-#ifdef __linux__
++#if defined(__linux__) || defined(__ORBIS__)
+         gmem_dmabuf = false;  // (the next boot decides again)
+ #endif
+     }
+@@ -6038,6 +6082,11 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
+             if (out_bpb == fi->bpb) memcpy(dr, sr, out_row);
+             else for (uint32_t x = 0; x < wb; x++) { memcpy(dr + x * SF2C_EXEC_N_4_4B22, sr + x * SF2C_EXEC_N_3_4E07, SF2C_EXEC_N_3_4E07); dr[x * SF2C_EXEC_N_4_4B22 + SF2C_EXEC_N_3_4E07] = SF2C_EXEC_N_255_9556; }
+         }
++#ifdef __ORBIS__
++    if (rg[0] == 0 && rg[1] == 0 && nz == 1 && out_bpb == fi->bpb)
++        ps4_maybe_override_ui_texture((uint8_t *)s.ptr, (uint32_t)rg[SF2C_EXEC_N_3_4E07],
++                                      (uint32_t)rg[SF2C_EXEC_N_4_4B22], (uint32_t)level, out_row * hb);
++#endif
+     VkBufferImageCopy c = {.bufferOffset = s.off, .bufferRowLength = wb * fi->bw, .bufferImageHeight = hb * fi->bh,
+                            .imageSubresource = {b->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT : b->aspect,
+                                                 (uint32_t)level, array ? (uint32_t)rg[SF2C_EXEC_N_2_D473] : 0, array ? nz : 1},
+diff --git a/runtime/nvn/vulkan/shaders.c b/runtime/nvn/vulkan/shaders.c
+index d9f0468..cd1b304 100644
+--- a/runtime/nvn/vulkan/shaders.c
++++ b/runtime/nvn/vulkan/shaders.c
+@@ -45,7 +45,11 @@ static uint32_t *cache_load(uint64_t h, size_t *nwords) {
+ 
+ static void cache_store(uint64_t h, const uint32_t *spv, size_t nwords) {
+     static int made;
++#ifdef __ORBIS__
++    if (!made) { made = 1; mkdir(SF2C_SHADERS_S_CACHE_C87A, 0777); mkdir(SF2C_SHADERS_S_CACHE_SPIRV_DA88, 0777); }
++#else
+     if (!made) { made = 1; mkdir(SF2C_SHADERS_S_CACHE_C87A, SF2C_SHADERS_N_0755_64A5); mkdir(SF2C_SHADERS_S_CACHE_SPIRV_DA88, SF2C_SHADERS_N_0755_64A5); }
++#endif
+     char path[SF2C_SHADERS_N_64_A68B], tmp[SF2C_SHADERS_N_80_4844];
+     snprintf(path, sizeof path, SF2C_SHADERS_S_CACHE_SPIRV_016LLX_SPV_9CA7, (unsigned long long)h);
+     snprintf(tmp, sizeof tmp, SF2C_SHADERS_S_S_LLX_EE67, path, (unsigned long long)(uintptr_t)&made ^ (unsigned long long)(uintptr_t)spv);
 diff --git a/runtime/nvn/vulkan/textures.c b/runtime/nvn/vulkan/textures.c
-index 09faefb..221c2fa 100644
+index 09faefb..80de2d9 100644
 --- a/runtime/nvn/vulkan/textures.c
 +++ b/runtime/nvn/vulkan/textures.c
-@@ -14,6 +14,37 @@
+@@ -14,6 +14,77 @@
  #include "record.h"
  #include "../astc.h"
  #include "../tex_hash.h"
 +
 +#ifdef __ORBIS__
-+/* Runtime PS4 DualShock 4 button prompt atlas override (exact 1024x1024 BC3/DXT5 match). */
-+static void ps4_maybe_override_switch_controls(uint8_t *lin, uint32_t w, uint32_t h, uint32_t lv, uint64_t sz) {
-+    if (lv != 0 || w != 1024 || h != 1024 || sz != 1048576ULL) return;
-+    static int loaded = 0; /* 0 = unloaded, 1 = ok, -1 = missing */
-+    static uint8_t *ps4_bc3 = NULL;
-+    if (loaded == -1) return;
-+    uint64_t fnv = 14695981039346656037ULL;
-+    for (uint64_t i = 0; i < 1048576ULL; i++) {
-+        fnv ^= lin[i];
-+        fnv *= 1099511628211ULL;
-+    }
-+    if (fnv != 0x4c0171332f55da03ULL) return;
-+    if (loaded == 0) {
-+        FILE *f = fopen("/data/sf2/ps4_icons/SwitchControls_ps4.bc3", "rb");
-+        if (!f) { loaded = -1; return; }
-+        ps4_bc3 = (uint8_t *)malloc(1048576ULL);
-+        if (!ps4_bc3 || fread(ps4_bc3, 1, 1048576ULL, f) != 1048576ULL) {
-+            free(ps4_bc3); ps4_bc3 = NULL; fclose(f); loaded = -1; return;
++/* Runtime PS4 DualShock 4 UI texture overrides (O(1) 2-word fast-probe + exact FNV-1a verify).
++ * Covers SwitchControls (1024x1024), SwitchControllers (2048x2048), switch_joycons_icon (300x300). */
++typedef struct {
++    uint32_t w, h;
++    uint64_t sz;
++    uint64_t off1, val1;
++    uint64_t off2, val2;
++    uint64_t fnv;
++    const char *path;
++    int loaded; /* 0 = unloaded, 1 = ok, -1 = missing */
++    uint8_t *data;
++} Ps4UiOverride;
++
++static Ps4UiOverride g_ps4_ui_overrides[] = {
++    { 1024, 1024, 1048576ULL,
++      753664ULL,  0x449849c4924901dcULL,
++      888832ULL,  0xbb63b6e06e96ec24ULL,
++      0x4c0171332f55da03ULL,
++      "/data/sf2/ps4_icons/SwitchControls_ps4.bc3", 0, NULL },
++    { 2048, 2048, 4194304ULL,
++      1990656ULL, 0xe4ee06e06e066c6bULL,
++      2752512ULL, 0xdb6c06c06c4e0302ULL,
++      0xa1ad267aa259b422ULL,
++      "/data/sf2/ps4_icons/SwitchControllers_ps4.bc3", 0, NULL },
++    { 300,  300,  90000ULL,
++      20480ULL,   0xffffffff9ff8fdfaULL,
++      45056ULL,   0x249000db6db64305ULL,
++      0x35b998ea177cae1cULL,
++      "/data/sf2/ps4_icons/switch_joycons_icon_ps4.bc3", 0, NULL },
++};
++
++void ps4_maybe_override_ui_texture(uint8_t *lin, uint32_t w, uint32_t h, uint32_t lv, uint64_t sz) {
++    if (lv != 0 || !lin) return;
++    for (size_t k = 0; k < sizeof(g_ps4_ui_overrides) / sizeof(g_ps4_ui_overrides[0]); k++) {
++        Ps4UiOverride *ov = &g_ps4_ui_overrides[k];
++        if (w != ov->w || h != ov->h || sz != ov->sz || ov->loaded == -1) continue;
++        /* O(1) 2-word fast-reject: avoids hashing unrelated 1024x1024 / 2048x2048 textures */
++        uint64_t s1 = 0, s2 = 0;
++        memcpy(&s1, lin + ov->off1, sizeof s1);
++        if (s1 != ov->val1) continue;
++        memcpy(&s2, lin + ov->off2, sizeof s2);
++        if (s2 != ov->val2) continue;
++        uint64_t fnv = 14695981039346656037ULL;
++        for (uint64_t i = 0; i < ov->sz; i++) {
++            fnv ^= lin[i];
++            fnv *= 1099511628211ULL;
 +        }
-+        fclose(f);
-+        loaded = 1;
-+        LOG("[ps4-ui] Loaded PS4 DualShock 4 button atlas (/data/sf2/ps4_icons/SwitchControls_ps4.bc3)\n");
-+    }
-+    if (loaded == 1 && ps4_bc3) {
-+        memcpy(lin, ps4_bc3, 1048576ULL);
++        if (fnv != ov->fnv) continue;
++        if (ov->loaded == 0) {
++            FILE *f = fopen(ov->path, "rb");
++            if (!f) { ov->loaded = -1; return; }
++            ov->data = (uint8_t *)malloc((size_t)ov->sz);
++            if (!ov->data || fread(ov->data, 1, (size_t)ov->sz, f) != (size_t)ov->sz) {
++                free(ov->data); ov->data = NULL; fclose(f); ov->loaded = -1; return;
++            }
++            fclose(f);
++            ov->loaded = 1;
++            extern void ps4_boot_tracef(const char *fmt, ...);
++            ps4_boot_tracef("sf2/ui: loaded %s (%ux%u)", ov->path, ov->w, ov->h);
++            LOG("[ps4-ui] Loaded PS4 DualShock 4 atlas: %s (%ux%u)\n", ov->path, ov->w, ov->h);
++        }
++        if (ov->loaded == 1 && ov->data) {
++            memcpy(lin, ov->data, (size_t)ov->sz);
++        }
++        return;
 +    }
 +}
 +#endif
@@ -396,21 +3234,149 @@ index 09faefb..221c2fa 100644
  #include "../renderer.h"
  #include "../../settings.h"
  
-@@ -685,6 +716,9 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
+@@ -596,7 +667,11 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
+     if (!t->addr || t->target == SF2C_TEXTURES_N_10_4A44) return;
+     uint64_t frame = vk_frame_counter();
+     if (b->uploaded && b->checked_frame == frame) return;
++#ifdef __ORBIS__
++    if (b->uploaded && !b->dynamic && ((frame + ((uintptr_t)b >> SF2C_TEXTURES_N_6_E7F6)) & 31u)) return;
++#else
+     if (b->uploaded && !b->dynamic && ((frame + ((uintptr_t)b >> SF2C_TEXTURES_N_6_E7F6)) & SF2C_TEXTURES_N_7_7902)) return;
++#endif
+     const FormatInfo *fi = t->layout.fmt;
+     if (!fi || !fi->bpb) return;
+     VkFmt mf = fmt_of(t->format);
+@@ -604,12 +679,20 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
+     b->checked_frame = frame;
+     prof_tex_checks++;
+     if (t->flags & SF2C_TEXTURES_N_0X10_BF9C) b->dynamic = true;
++#ifdef __ORBIS__
++    if (full_hash_budget_frame != frame) { full_hash_budget_frame = frame; full_hash_budget = 1u << 20; }
++#else
+     if (full_hash_budget_frame != frame) { full_hash_budget_frame = frame; full_hash_budget = SF2C_TEXTURES_N_4_4B22 << SF2C_TEXTURES_N_20_F5CA; }
++#endif
+     const uint8_t *mem = (const uint8_t *)(uintptr_t)t->addr;
+     static int always_full = -1;
+     if (always_full < 0) always_full = getenv(SF2C_TEXTURES_S_SF2RECOMP_TEX_FULLHASH_DEFD) ? 1 : 0;
+     bool full = b->dynamic || !b->uploaded || always_full;
++#ifdef __ORBIS__
++    bool periodic = frame - b->full_frame >= 600u && full_hash_budget >= total;
++#else
+     bool periodic = frame - b->full_frame >= SF2C_TEXTURES_N_120_2ABA && full_hash_budget >= total;  // (safety net: a full hash now and then)
++#endif
+     if (!full && periodic) { full = true; full_hash_budget -= total; }
+     // The OS's page write tracking (exec.c vk_pages_changed, shared with the vertex cache): texture memory the CPU
+     // hasn't written since the last check is not hashed at all (dynamic textures were fully hashed every frame,
+@@ -685,6 +768,9 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
              } else {
                  tegra_deswizzle(src, lin, l.wb, l.hb, l.d, fi->bpb, l.block_height_log2, l.block_depth_log2);
              }
 +#ifdef __ORBIS__
-+            ps4_maybe_override_switch_controls(lin, l.w, l.h, lv, sz);
++            ps4_maybe_override_ui_texture(lin, l.w, l.h, lv, sz);
 +#endif
              if (expand) {  // RGB8 -> RGBA8
                  uint8_t *o = s.ptr;
                  uint64_t n = (uint64_t)l.wb * l.hb * l.d;
+@@ -865,6 +951,42 @@ void renderer_movie_clear(void) {
+     pthread_mutex_unlock(&movie_frame_lock);
+ }
+ 
++#ifdef __ORBIS__
++extern const uint8_t *ps4_boot_splash_frame(uint32_t *w, uint32_t *h, bool *dirty);
++static NvnTexture ps4_splash_texture;
++static bool ps4_splash_initialized;
++
++NvnTexture *renderer_boot_splash_texture(void) {
++    uint32_t w = 0, h = 0;
++    bool dirty = false;
++    const uint8_t *rgba = ps4_boot_splash_frame(&w, &h, &dirty);
++    if (!rgba || !w || !h) return NULL;
++    if (!ps4_splash_initialized) {
++        memset(&ps4_splash_texture, 0, sizeof ps4_splash_texture);
++        ps4_splash_texture.target = 1;
++        ps4_splash_texture.format = SF2C_TEXTURES_N_0X25_2611;
++        ps4_splash_texture.width = w;
++        ps4_splash_texture.height = h;
++        ps4_splash_texture.depth = 1;
++        ps4_splash_texture.levels = 1;
++        ps4_splash_texture.samples = 1;
++        ps4_splash_texture.layout.width = w;
++        ps4_splash_texture.layout.height = h;
++        ps4_splash_texture.layout.depth = 1;
++        ps4_splash_texture.layout.layers = 1;
++        ps4_splash_texture.layout.levels = 1;
++        ps4_splash_texture.layout.fmt = nvn_format_info(ps4_splash_texture.format);
++        tegra_layout_init(&ps4_splash_texture.layout);
++        snprintf(ps4_splash_texture.label, sizeof ps4_splash_texture.label, "ps4_boot_splash");
++        ps4_splash_initialized = true;
++        dirty = true;
++    }
++    tex_backend(&ps4_splash_texture);
++    if (dirty) upload_rgba_now(&ps4_splash_texture, rgba, w, h, w * 4u);
++    return &ps4_splash_texture;
++}
++#endif
++
+ // ================================================================== views
+ #define VIEW_TAB SF2C_TEXTURES_VIEW_TAB
+ typedef struct { TexBackend *b; uint64_t k1, k2; VkImageView view; } ViewEnt;
+diff --git a/runtime/nvn/vulkan/vk.h b/runtime/nvn/vulkan/vk.h
+index 55ec8d8..d78dc2c 100644
+--- a/runtime/nvn/vulkan/vk.h
++++ b/runtime/nvn/vulkan/vk.h
+@@ -158,3 +158,7 @@ VkShaderModule vk_builtin_shader(const char *name);  // internal shaders (clear,
+ void vk_save_png(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h);
+ void vk_guest_heap_preload(void);      // render thread, while presenting a movie
+ void vk_guest_heap_preload_end(void);  // renderer stopped/idle; join and discard unused preparation
++
++#ifdef __ORBIS__
++void ps4_maybe_override_ui_texture(uint8_t *lin, uint32_t w, uint32_t h, uint32_t lv, uint64_t sz);
++#endif
+diff --git a/runtime/paths.c b/runtime/paths.c
+index 13f6228..1c14ad6 100644
+--- a/runtime/paths.c
++++ b/runtime/paths.c
+@@ -54,7 +54,11 @@ static bool mkdirs(const char *path) {
+         if (*p && *p != SF2C_PATHS_CH_EMPTY_0825) continue;
+         char end = *p;
+         *p = 0;
++#ifdef __ORBIS__
++        if (mkdir(copy, 0777) && errno != EEXIST) return false;
++#else
+         if (mkdir(copy, SF2C_PATHS_N_0755_64A5) && errno != EEXIST) return false;
++#endif
+         struct stat st;
+         if (stat(copy, &st) || !S_ISDIR(st.st_mode)) return false;
+         *p = end;
 diff --git a/runtime/platform.h b/runtime/platform.h
-index 686e20a..aca61c5 100644
+index 686e20a..3d2dd34 100644
 --- a/runtime/platform.h
 +++ b/runtime/platform.h
-@@ -77,7 +77,7 @@ bool plat_probe_read(uint64_t addr, void *out, size_t size);
+@@ -32,9 +32,13 @@ bool plat_reset_guest(uint64_t lo, uint64_t hi);
+ // reset for the range. Returns the count (max: maybe more), or -1 where there is no tracking (macOS, older Linux).
+ // Page size: *page.
+ int plat_written_pages(uint64_t addr, uint64_t size, uint64_t *pages, int max, uint64_t *page);
+-#ifdef __linux__
++#if defined(__linux__) || defined(__ORBIS__)
+ void plat_write_tracking_off(const char *why);  // tracking off from now on (unless SF2RECOMP_WRITE_TRACKING=1)
+ #endif
++#ifdef __ORBIS__
++void plat_decommit(uint64_t addr, uint64_t size);
++void plat_mark_external_mapped(uint64_t addr, uint64_t size);
++#endif
+ enum { PLAT_PROT_NONE = 0, PLAT_PROT_READ = 1, PLAT_PROT_RW = SF2C_PLATFORM_N_3_4E07 };
+ int plat_protect(uint64_t addr, uint64_t size, int prot);  // 0 on success
+ #define PLAT_PAGE SF2C_PLATFORM_N_0X4000ULL_E24A  // largest page size we deal with (macOS 16K; multiple of Windows' 4K)
+@@ -51,7 +55,7 @@ uint64_t plat_thread_cpu_ns(void);  // the calling thread's CPU time so far (use
+ // The calling thread is one of the frame's critical threads: on Windows, no power throttling (EcoQoS) for it and, on a
+ // hybrid CPU, a preference for the performance cores (selected CPU sets; SF2RECOMP_PCORE=0: off). Elsewhere a no-op.
+ enum { PLAT_PERF_GAME, PLAT_PERF_RENDER, PLAT_PERF_VSYNC };
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__ORBIS__)
+ void plat_thread_perf_core(int role);
+ #else
+ static inline void plat_thread_perf_core(int role) { (void)role; }
+@@ -77,7 +81,7 @@ bool plat_probe_read(uint64_t addr, void *out, size_t size);
  int plat_host_thread_id(void);
  bool plat_host_thread_alive(int tid);
  void plat_exec(char *const argv[]);  // replace the process (NULL = same command line); returns only on failure
@@ -450,10 +3416,24 @@ index 6f4704c..efc55ce 100644
              dir->files[dir->nfiles++] = f;
          } else {
 diff --git a/runtime/services/fs.c b/runtime/services/fs.c
-index 0c3f9c0..94b004f 100644
+index 0c3f9c0..ea6ca2e 100644
 --- a/runtime/services/fs.c
 +++ b/runtime/services/fs.c
-@@ -53,18 +53,96 @@ static int base_file_fd(int i) {  // (g_base_lock held)
+@@ -25,6 +25,13 @@
+ #define FS_PATH_EXISTS MAKE_RESULT(SF2C_FS_N_2_D473, SF2C_FS_N_2_D473)
+ #define FS_TARGET_LOCKED MAKE_RESULT(SF2C_FS_N_2_D473, SF2C_FS_N_7_7902)
+ #define FS_NOT_EMPTY MAKE_RESULT(SF2C_FS_N_2_D473, SF2C_FS_N_8_2C62)
++#ifdef __ORBIS__
++#define FS_DIR_MODE  0777
++#define FS_FILE_MODE 0666
++#else
++#define FS_DIR_MODE  SF2C_FS_N_0755_64A5
++#define FS_FILE_MODE SF2C_FS_N_0644_3ED6
++#endif
+ 
+ const char *g_save_dir = g_settings.save_directory;
+ 
+@@ -53,18 +60,361 @@ static int base_file_fd(int i) {  // (g_base_lock held)
      return fd;
  }
  
@@ -539,11 +3519,276 @@ index 0c3f9c0..94b004f 100644
  }
  
  // n bytes of the base image at off (past its end: zeros)
++#ifdef __ORBIS__
++/* 32 MiB (128 x 256 KiB) O(1)-hashed LRU + 1-block sequential read-ahead cache for romfs.img:
++ * eliminates thousands of small PS4 HDD pread syscalls and double-copies during boot and
++ * fight loading, keeping hot Unity headers, XMLs, character/weapon/arena assets in RAM.
++ * Also cleanly patches "Joy-Con" -> "PS4 Pad" in-place once per cached block. */
++#define ORBIS_ROM_BLK_SHIFT  18u
++#define ORBIS_ROM_BLK_SIZE   (1u << ORBIS_ROM_BLK_SHIFT) /* 256 KiB */
++#define ORBIS_ROM_BLK_SLOTS  128
++#define ORBIS_ROM_HASH_SIZE  512u
++#define ORBIS_ROM_HASH_MASK  (ORBIS_ROM_HASH_SIZE - 1u)
++#define ORBIS_ROM_BYPASS_SZ  (2u << 20)                  /* 2 MiB */
++typedef struct {
++    uint64_t blk_idx;
++    uint64_t lru;
++    uint32_t valid_len;
++    uint8_t *data;
++} OrbisRomCacheSlot;
++static pthread_mutex_t g_rom_cache_mu = PTHREAD_MUTEX_INITIALIZER;
++static OrbisRomCacheSlot g_rom_cache[ORBIS_ROM_BLK_SLOTS];
++static int16_t g_rom_hash[ORBIS_ROM_HASH_SIZE];
++static bool g_rom_hash_init;
++static uint64_t g_rom_cache_tick;
++static uint64_t g_rom_last_miss_blk = ~0ULL;
++static uint8_t *g_rom_ra_buf; /* 512 KiB host buffer for 2-block sequential read-ahead */
++
++static void orbis_patch_joycon_text(uint8_t *buf, size_t len) {
++    if (len < 7) return;
++    /* Fast scan via memchr('J') — runs once per 256 KiB block fill */
++    uint8_t *p = buf, *end = buf + len - 6;
++    while (p < end) {
++        uint8_t *j = (uint8_t *)memchr(p, 'J', (size_t)(end - p));
++        if (!j) break;
++        if (memcmp(j, "Joy-Con", 7) == 0) {
++            memcpy(j, "PS4 Pad", 7);
++            p = j + 7;
++        } else {
++            p = j + 1;
++        }
++    }
++}
++
++static inline uint32_t orbis_rom_hash_idx(uint64_t blk) {
++    return (uint32_t)(((blk * 11400714819323198485ULL) >> 55) & ORBIS_ROM_HASH_MASK);
++}
++
++static void orbis_rom_hash_ensure_locked(void) {
++    if (g_rom_hash_init) return;
++    for (uint32_t i = 0; i < ORBIS_ROM_HASH_SIZE; ++i) g_rom_hash[i] = -1;
++    for (int i = 0; i < ORBIS_ROM_BLK_SLOTS; ++i) g_rom_cache[i].blk_idx = ~0ULL;
++    g_rom_hash_init = true;
++}
++
++static int orbis_rom_hash_find_locked(uint64_t blk) {
++    uint32_t h = orbis_rom_hash_idx(blk);
++    for (uint32_t probe = 0; probe < ORBIS_ROM_HASH_SIZE; ++probe) {
++        int16_t s = g_rom_hash[(h + probe) & ORBIS_ROM_HASH_MASK];
++        if (s < 0) return -1;
++        if (g_rom_cache[s].valid_len && g_rom_cache[s].blk_idx == blk) return (int)s;
++    }
++    return -1;
++}
++
++static void orbis_rom_hash_insert_locked(uint64_t blk, int slot) {
++    uint32_t h = orbis_rom_hash_idx(blk);
++    for (uint32_t probe = 0; probe < ORBIS_ROM_HASH_SIZE; ++probe) {
++        uint32_t idx = (h + probe) & ORBIS_ROM_HASH_MASK;
++        if (g_rom_hash[idx] < 0) {
++            g_rom_hash[idx] = (int16_t)slot;
++            return;
++        }
++    }
++}
++
++static void orbis_rom_hash_remove_locked(uint64_t blk, int slot) {
++    uint32_t h = orbis_rom_hash_idx(blk);
++    uint32_t pos = ORBIS_ROM_HASH_SIZE;
++    for (uint32_t probe = 0; probe < ORBIS_ROM_HASH_SIZE; ++probe) {
++        uint32_t idx = (h + probe) & ORBIS_ROM_HASH_MASK;
++        int16_t s = g_rom_hash[idx];
++        if (s < 0) return;
++        if (s == slot) { pos = idx; break; }
++    }
++    if (pos == ORBIS_ROM_HASH_SIZE) return;
++    /* Backward-shift deletion preserves probe chains without tombstones */
++    uint32_t cur = pos;
++    for (;;) {
++        uint32_t next = (cur + 1u) & ORBIS_ROM_HASH_MASK;
++        int16_t ns = g_rom_hash[next];
++        if (ns < 0) { g_rom_hash[cur] = -1; return; }
++        uint32_t home = orbis_rom_hash_idx(g_rom_cache[ns].blk_idx);
++        uint32_t dist_next = (next - home) & ORBIS_ROM_HASH_MASK;
++        uint32_t dist_cur  = (cur  - home) & ORBIS_ROM_HASH_MASK;
++        if (dist_cur < dist_next) {
++            g_rom_hash[cur] = ns;
++            cur = next;
++        } else {
++            /* Keep scanning until empty slot or shiftable entry */
++            uint32_t scan = (next + 1u) & ORBIS_ROM_HASH_MASK;
++            bool moved = false;
++            while (g_rom_hash[scan] >= 0) {
++                int16_t ss = g_rom_hash[scan];
++                uint32_t sh = orbis_rom_hash_idx(g_rom_cache[ss].blk_idx);
++                if (((cur - sh) & ORBIS_ROM_HASH_MASK) < ((scan - sh) & ORBIS_ROM_HASH_MASK)) {
++                    g_rom_hash[cur] = ss;
++                    cur = scan;
++                    moved = true;
++                    break;
++                }
++                scan = (scan + 1u) & ORBIS_ROM_HASH_MASK;
++            }
++            if (!moved) { g_rom_hash[cur] = -1; return; }
++        }
++    }
++}
++
++static int orbis_rom_pick_victim_locked(int avoid_slot) {
++    int victim = -1;
++    for (int i = 0; i < ORBIS_ROM_BLK_SLOTS; ++i) {
++        if (i == avoid_slot) continue;
++        if (!g_rom_cache[i].valid_len) return i;
++        if (victim < 0 || g_rom_cache[i].lru < g_rom_cache[victim].lru) victim = i;
++    }
++    return victim >= 0 ? victim : 0;
++}
++
++static uint8_t *orbis_rom_ensure_slot_mem_locked(int *slot_io, int avoid_slot) {
++    int s = *slot_io;
++    if (g_rom_cache[s].data) return g_rom_cache[s].data;
++    g_rom_cache[s].data = (uint8_t *)malloc(ORBIS_ROM_BLK_SIZE);
++    if (g_rom_cache[s].data) return g_rom_cache[s].data;
++    /* OOM-proof fallback: reuse LRU already-allocated slot instead of failing */
++    int fallback = -1;
++    for (int i = 0; i < ORBIS_ROM_BLK_SLOTS; ++i) {
++        if (i == avoid_slot || !g_rom_cache[i].data) continue;
++        if (fallback < 0 || g_rom_cache[i].lru < g_rom_cache[fallback].lru) fallback = i;
++    }
++    if (fallback >= 0) {
++        *slot_io = fallback;
++        return g_rom_cache[fallback].data;
++    }
++    return NULL;
++}
++
++static ssize_t orbis_pread_host(int fd, uint8_t *host_buf, size_t n, off_t off) {
++    size_t done = 0;
++    while (done < n) {
++        ssize_t r = pread(fd, host_buf + done, n - done, off + (off_t)done);
++        if (r < 0 && errno == EINTR) continue;
++        if (r < 0) return -1;
++        if (r == 0) break;
++        done += (size_t)r;
++    }
++    return (ssize_t)done;
++}
++
++static void orbis_rom_cache_clear(void) {
++    pthread_mutex_lock(&g_rom_cache_mu);
++    for (int i = 0; i < ORBIS_ROM_BLK_SLOTS; i++) {
++        g_rom_cache[i].valid_len = 0;
++        g_rom_cache[i].blk_idx = ~0ULL;
++        g_rom_cache[i].lru = 0;
++    }
++    for (uint32_t i = 0; i < ORBIS_ROM_HASH_SIZE; ++i) g_rom_hash[i] = -1;
++    g_rom_hash_init = true;
++    g_rom_last_miss_blk = ~0ULL;
++    pthread_mutex_unlock(&g_rom_cache_mu);
++}
++
++static ssize_t orbis_rom_cached_pread(int fd, void *dst_, size_t n, off_t off) {
++    if (!n) return 0;
++    /* Huge streaming reads (>= 2 MiB, e.g. raw .resS media) bypass block cache to protect hot metadata. */
++    if (n >= ORBIS_ROM_BYPASS_SZ) {
++        return orbis_pread_bounce(fd, dst_, n, off);
++    }
++    uint8_t *dst = (uint8_t *)dst_;
++    size_t done = 0;
++    uint64_t cur = (uint64_t)off;
++    pthread_mutex_lock(&g_rom_cache_mu);
++    orbis_rom_hash_ensure_locked();
++    while (done < n) {
++        uint64_t blk = cur >> ORBIS_ROM_BLK_SHIFT;
++        uint32_t boff = (uint32_t)(cur & (ORBIS_ROM_BLK_SIZE - 1u));
++        int hit = orbis_rom_hash_find_locked(blk);
++        if (hit < 0) {
++            bool do_ra = (blk == g_rom_last_miss_blk + 1ULL) &&
++                         (orbis_rom_hash_find_locked(blk + 1ULL) < 0);
++            g_rom_last_miss_blk = blk;
++            hit = orbis_rom_pick_victim_locked(-1);
++            uint8_t *slot_mem = orbis_rom_ensure_slot_mem_locked(&hit, -1);
++            if (!slot_mem) {
++                pthread_mutex_unlock(&g_rom_cache_mu);
++                ssize_t r = orbis_pread_bounce(fd, dst + done, n - done, (off_t)cur);
++                if (r < 0) return -1;
++                orbis_patch_joycon_text(dst + done, (size_t)r);
++                return (ssize_t)(done + (size_t)r);
++            }
++            if (g_rom_cache[hit].valid_len) {
++                orbis_rom_hash_remove_locked(g_rom_cache[hit].blk_idx, hit);
++                g_rom_cache[hit].valid_len = 0;
++            }
++            /* Sequential read-ahead: 1 single 512 KiB HDD pread populates both blk and blk+1 */
++            if (do_ra && !g_rom_ra_buf) g_rom_ra_buf = (uint8_t *)malloc(ORBIS_ROM_BLK_SIZE * 2u);
++            if (do_ra && g_rom_ra_buf) {
++                ssize_t r2 = orbis_pread_host(fd, g_rom_ra_buf, ORBIS_ROM_BLK_SIZE * 2u,
++                                              (off_t)(blk << ORBIS_ROM_BLK_SHIFT));
++                if (r2 < 0) {
++                    pthread_mutex_unlock(&g_rom_cache_mu);
++                    return -1;
++                }
++                uint32_t len0 = (uint32_t)((size_t)r2 > ORBIS_ROM_BLK_SIZE ? ORBIS_ROM_BLK_SIZE : (size_t)r2);
++                memcpy(slot_mem, g_rom_ra_buf, len0);
++                if (len0 > 0) orbis_patch_joycon_text(slot_mem, len0);
++                g_rom_cache[hit].blk_idx = blk;
++                g_rom_cache[hit].valid_len = len0;
++                if (len0 > 0) orbis_rom_hash_insert_locked(blk, hit);
++                if ((size_t)r2 > ORBIS_ROM_BLK_SIZE) {
++                    uint32_t len1 = (uint32_t)((size_t)r2 - ORBIS_ROM_BLK_SIZE);
++                    int s1 = orbis_rom_pick_victim_locked(hit);
++                    uint8_t *m1 = orbis_rom_ensure_slot_mem_locked(&s1, hit);
++                    if (m1 && s1 != hit) {
++                        if (g_rom_cache[s1].valid_len) {
++                            orbis_rom_hash_remove_locked(g_rom_cache[s1].blk_idx, s1);
++                            g_rom_cache[s1].valid_len = 0;
++                        }
++                        memcpy(m1, g_rom_ra_buf + ORBIS_ROM_BLK_SIZE, len1);
++                        orbis_patch_joycon_text(m1, len1);
++                        g_rom_cache[s1].blk_idx = blk + 1ULL;
++                        g_rom_cache[s1].valid_len = len1;
++                        g_rom_cache[s1].lru = ++g_rom_cache_tick;
++                        orbis_rom_hash_insert_locked(blk + 1ULL, s1);
++                        g_rom_last_miss_blk = blk + 1ULL;
++                    }
++                }
++            } else {
++                ssize_t r = orbis_pread_host(fd, slot_mem, ORBIS_ROM_BLK_SIZE,
++                                             (off_t)(blk << ORBIS_ROM_BLK_SHIFT));
++                if (r < 0) {
++                    pthread_mutex_unlock(&g_rom_cache_mu);
++                    return -1;
++                }
++                g_rom_cache[hit].blk_idx = blk;
++                g_rom_cache[hit].valid_len = (uint32_t)r;
++                if (r > 0) {
++                    orbis_patch_joycon_text(slot_mem, (size_t)r);
++                    orbis_rom_hash_insert_locked(blk, hit);
++                }
++            }
++        }
++        g_rom_cache[hit].lru = ++g_rom_cache_tick;
++        if (boff >= g_rom_cache[hit].valid_len) break;
++        size_t avail = g_rom_cache[hit].valid_len - boff;
++        size_t take = n - done < avail ? n - done : avail;
++        memcpy(dst + done, g_rom_cache[hit].data + boff, take);
++        done += take;
++        cur += take;
++        if (g_rom_cache[hit].valid_len < ORBIS_ROM_BLK_SIZE) break;
++    }
++    pthread_mutex_unlock(&g_rom_cache_mu);
++    return (ssize_t)done;
++}
++#endif
++
  static ssize_t base_pread(void *dst_, uint64_t n, uint64_t off) {
 -    if (g_base_fd >= 0) return pread(g_base_fd, dst_, n, (off_t)off);
 +    if (g_base_fd >= 0) {
 +#ifdef __ORBIS__
-+        return orbis_pread_bounce(g_base_fd, dst_, (size_t)n, (off_t)off);
++        extern void ps4_boot_splash_note_io(size_t bytes);
++        ssize_t r = orbis_rom_cached_pread(g_base_fd, dst_, (size_t)n, (off_t)off);
++        if (r > 0) ps4_boot_splash_note_io((size_t)r);
++        return r;
 +#else
 +        return pread(g_base_fd, dst_, n, (off_t)off);
 +#endif
@@ -551,7 +3796,7 @@ index 0c3f9c0..94b004f 100644
      uint8_t *dst = dst_;
      memset(dst, 0, n);
      uint64_t end = off + n;
-@@ -87,7 +165,11 @@ static ssize_t base_pread(void *dst_, uint64_t n, uint64_t off) {
+@@ -87,13 +437,23 @@ static ssize_t base_pread(void *dst_, uint64_t n, uint64_t off) {
          uint64_t a = off > f->start ? off : f->start, b = end < f->start + f->size ? end : f->start + f->size;
          if (a >= b) continue;
          int fd = base_file_fd(i);
@@ -563,7 +3808,29 @@ index 0c3f9c0..94b004f 100644
              pthread_mutex_unlock(&g_base_lock);
              LOG(SF2C_FS_S_FS_CAN_T_READ_S_N_9FCD, f->path);
              return -1;
-@@ -229,6 +311,7 @@ static void storage(Service *s, IpcReq *req, IpcResp *resp) {
+         }
+     }
+     pthread_mutex_unlock(&g_base_lock);
++#ifdef __ORBIS__
++    {
++        extern void ps4_boot_splash_note_io(size_t bytes);
++        ps4_boot_splash_note_io((size_t)n);
++    }
++#endif
+     return (ssize_t)n;
+ }
+ 
+@@ -103,6 +463,9 @@ static void base_close(void) {
+     romfs_layout_free(&g_base);
+     if (g_base_fd >= 0) close(g_base_fd);
+     g_base_fd = -1;
++#ifdef __ORBIS__
++    orbis_rom_cache_clear();
++#endif
+     g_base_open = false;
+ }
+ 
+@@ -229,6 +592,7 @@ static void storage(Service *s, IpcReq *req, IpcResp *resp) {
          if (size > b->size) size = b->size;
          ssize_t n = base_pread((uint8_t *)(uintptr_t)b->addr, size, off);
          if (n < 0) LOG(SF2C_FS_S_FS_STORAGE_READ_FAILED_AT_LL_A2A4, off, strerror(errno));
@@ -571,7 +3838,49 @@ index 0c3f9c0..94b004f 100644
          {
              const char *path = romfs_file_at(off);
              static const char *last;
-@@ -491,7 +574,11 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
+@@ -314,7 +678,7 @@ static void sync_dir_of(const char *path) {
+     char *slash = strrchr(d, SF2C_FS_CH_EMPTY_0825);
+     if (!slash) return;
+     *slash = 0;
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__ORBIS__)
+     int fd = open(d, O_RDONLY);
+     if (fd >= 0) { fsync(fd); close(fd); }
+ #endif
+@@ -350,7 +714,7 @@ static bool copy_fd(int in, int out) {
+ static bool copy_file(const char *from, const char *to) {
+     int in = open(from, O_RDONLY);
+     if (in < 0) return false;
+-    int out = open(to, O_CREAT | O_TRUNC | O_WRONLY, SF2C_FS_N_0644_3ED6);
++    int out = open(to, O_CREAT | O_TRUNC | O_WRONLY, FS_FILE_MODE);
+     bool ok = out >= 0 && copy_fd(in, out);
+     int error = errno;
+     close(in);
+@@ -421,6 +785,23 @@ static void drop_slot(const char *path) {
+     unlink(pending);
+ }
+ 
++static void pending_drop(HostFs *fs, const char *p) {
++    if (!fs->journaled) return;
++    for (int i = 0; i < fs->npending; i++) {
++        if (!strcmp(fs->pending[i], p)) {
++            drop_slot(p);
++            if (i + 1 < fs->npending) {
++                memmove(fs->pending[i], fs->pending[i + 1],
++                        (size_t)(fs->npending - i - 1) * sizeof fs->pending[0]);
++                memmove(&fs->failed[i], &fs->failed[i + 1],
++                        (size_t)(fs->npending - i - 1) * sizeof fs->failed[0]);
++            }
++            fs->npending--;
++            break;
++        }
++    }
++}
++
+ static void commit(HostFs *fs) {
+     for (int i = 0; i < fs->npending; i++) {
+         const char *path = fs->pending[i];
+@@ -491,7 +872,11 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
          if (!b || off < 0 || size < 0) { resp->result = MAKE_RESULT(SF2C_FS_N_2_D473, SF2C_FS_N_6001_F4E9); break; }
          if ((uint64_t)size > b->size) size = (int64_t)b->size;
          if (f->dropped && f->fd < 0) { OUT(int64_t, 0) = 0; resp_size(resp, SF2C_FS_N_8_2C62); break; }  // (nothing open: empty)
@@ -583,7 +3892,7 @@ index 0c3f9c0..94b004f 100644
          if (n < 0) resp->result = errno_result();
          if (n > 0 && !f->scratch && (getenv(SF2C_FS_S_SF2RECOMP_LOG_FILES_4421) || strstr(f->path, SF2C_FS_S_SAVEDATA_DFAA))) {
              LOG(SF2C_FS_S_SAVE_READ_S_OFF_LLD_SIZE_LLD_E094, f->path, (long long)off, (long long)size, (long long)n);
-@@ -523,7 +610,11 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
+@@ -523,7 +908,11 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
          if (f->dropped) break;  // (reported when it was opened; the game is never told, see save_failed)
          int error = 0;
          for (int64_t done = 0; done < size;) {  // (a short write goes on from where it stopped)
@@ -595,7 +3904,7 @@ index 0c3f9c0..94b004f 100644
              if (n < 0 && errno == EINTR) continue;
              if (n <= 0) { error = n ? errno : EIO; break; }
              done += n;
-@@ -544,7 +635,11 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
+@@ -544,7 +933,11 @@ static void file(Service *s, IpcReq *req, IpcResp *resp) {
          break;
      case SF2C_FS_N_4_4B22: {
          struct stat sb;
@@ -607,7 +3916,7 @@ index 0c3f9c0..94b004f 100644
          resp_size(resp, SF2C_FS_N_8_2C62);
          break;
      }
-@@ -579,7 +674,11 @@ static void directory(Service *s, IpcReq *req, IpcResp *resp) {
+@@ -579,7 +972,11 @@ static void directory(Service *s, IpcReq *req, IpcResp *resp) {
                  char p[SF2C_FS_N_2048_BFA0];
                  struct stat sb;
                  snprintf(p, sizeof p, SF2C_FS_S_S_S_22D8, d->path, e->d_name);
@@ -619,3 +3928,287 @@ index 0c3f9c0..94b004f 100644
              }
              n++;
          }
+@@ -619,22 +1016,32 @@ static int rm_rf(const char *p, bool keep_root) {
+ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
+     HostFs *fs = s->state;
+     char p[SF2C_FS_N_2048_BFA0], p2[SF2C_FS_N_2048_BFA0];
++    int saved_errno = 0;
+     host_path(fs, in_path(req, 0), p, sizeof p);
+     switch (req->cmd) {
+     case 0: {  // CreateFile(option, size)
+-        int fd = open(p, O_CREAT | O_EXCL | O_RDWR, SF2C_FS_N_0644_3ED6);
+-        if (fd < 0) { resp->result = errno_result(); break; }
+-        if (ftruncate(fd, IN(int64_t, SF2C_FS_N_8_2C62))) resp->result = errno_result();
++        int fd = open(p, O_CREAT | O_EXCL | O_RDWR, FS_FILE_MODE);
++        if (fd < 0) { saved_errno = errno; resp->result = errno_result(); break; }
++        if (ftruncate(fd, IN(int64_t, SF2C_FS_N_8_2C62))) {
++            saved_errno = errno;
++            resp->result = errno_result();
++            close(fd);
++            unlink(p);
++            break;
++        }
+         close(fd);
+         break;
+     }
+-    case 1: if (unlink(p)) resp->result = errno_result(); break;
+-    case SF2C_FS_N_2_D473: if (mkdir(p, SF2C_FS_N_0755_64A5)) resp->result = errno_result(); break;
+-    case SF2C_FS_N_3_4E07: if (rmdir(p)) resp->result = errno_result(); break;
+-    case SF2C_FS_N_4_4B22: if (rm_rf(p, false)) resp->result = errno_result(); break;
++    case 1:
++        pending_drop(fs, p);
++        if (unlink(p)) { saved_errno = errno; resp->result = errno_result(); }
++        break;
++    case SF2C_FS_N_2_D473: if (mkdir(p, FS_DIR_MODE)) { saved_errno = errno; resp->result = errno_result(); } break;
++    case SF2C_FS_N_3_4E07: if (rmdir(p)) { saved_errno = errno; resp->result = errno_result(); } break;
++    case SF2C_FS_N_4_4B22: if (rm_rf(p, false)) { saved_errno = errno; resp->result = errno_result(); } break;
+     case SF2C_FS_N_5_EF2D: case SF2C_FS_N_6_E7F6:
+         host_path(fs, in_path(req, 1), p2, sizeof p2);
+-        if (rename(p, p2)) resp->result = errno_result();
++        if (rename(p, p2)) { saved_errno = errno; resp->result = errno_result(); }
+         break;
+     case SF2C_FS_N_7_7902: {  // GetEntryType
+         struct stat sb;
+@@ -666,7 +1073,7 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
+             }
+         }
+         if (fd < 0 && !scratch) fd = open(p, (mode & SF2C_FS_N_2_D473) ? O_RDWR : O_RDONLY);
+-        if (fd < 0 && !dropped) { resp->result = errno_result(); break; }
++        if (fd < 0 && !dropped) { saved_errno = errno; resp->result = errno_result(); break; }
+         HostFile *f = calloc(1, sizeof *f);
+         f->fd = fd;
+         snprintf(f->path, sizeof f->path, SF2C_FS_S_S_S_72BD, p, dropped ? SF2C_FS_S_WRITES_DROPPED_4C00 : scratch ? SF2C_FS_S_SCRATCH_COPY_05C9 : SF2C_FS_S_EMPTY_12AE);
+@@ -678,7 +1085,7 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
+     }
+     case SF2C_FS_N_9_1958: {  // OpenDirectory(mode)
+         DIR *d = opendir(p);
+-        if (!d) { resp->result = errno_result(); break; }
++        if (!d) { saved_errno = errno; resp->result = errno_result(); break; }
+         HostDir *hd = calloc(1, sizeof *hd);
+         hd->d = d;
+         hd->mode = (int)IN(uint32_t, 0);
+@@ -694,6 +1101,15 @@ static void filesystem(Service *s, IpcReq *req, IpcResp *resp) {
+     case SF2C_FS_N_14_8527: memset(resp->data, 0, SF2C_FS_N_0X20_A766); resp_size(resp, SF2C_FS_N_0X20_A766); break;
+     default: LOG(SF2C_FS_S_FS_IFILESYSTEM_CMD_U_OK_N_BDFF, req->cmd);
+     }
++#ifdef __ORBIS__
++    if ((resp->result && !(req->cmd == SF2C_FS_N_7_7902 && resp->result == FS_PATH_NOT_FOUND)) ||
++        req->cmd == 0 || req->cmd == 1 || req->cmd == SF2C_FS_N_8_2C62 || req->cmd == SF2C_FS_N_10_4A44)
++        LOG("[save-fs] cmd=%u result=0x%x errno=%d(%s) path=%.240s\n",
++            req->cmd, resp->result, saved_errno,
++            saved_errno ? strerror(saved_errno) : "ok", p);
++#else
++    (void)saved_errno;
++#endif
+ }
+ 
+ // Working files can live in userdata/ and other subdirectories. Never traverse
+@@ -736,7 +1152,7 @@ static bool seed_completed_save(const char *root) {
+         errno = ENAMETOOLONG; return false;
+     }
+     if (!access(users, F_OK)) return true;
+-    if (mkdir(directory, SF2C_FS_N_0755_64A5) && errno != EEXIST) return false;
++    if (mkdir(directory, FS_DIR_MODE) && errno != EEXIST) return false;
+     static const char *const names[] = {SF2C_FS_S_INITSETTINGS_BIN_1A92, SF2C_FS_S_USERS_XML_DEB4};
+     for (unsigned i = 0; i < sizeof names / sizeof names[0]; ++i) {
+         char source[SF2C_FS_N_1200_1519], target[SF2C_FS_N_1200_1519], temporary[SF2C_FS_N_1300_A037];
+@@ -766,8 +1182,8 @@ static Service *open_host_fs(const char *sub) {
+     char cmd[SF2C_FS_N_1200_1519];
+     snprintf(cmd, sizeof cmd, SF2C_FS_S_S_0030, fs->root);
+     for (char *q = cmd + 1; *q; q++)
+-        if (*q == SF2C_FS_CH_EMPTY_0825) { *q = 0; mkdir(cmd, SF2C_FS_N_0755_64A5); *q = SF2C_FS_CH_EMPTY_0825; }
+-    mkdir(cmd, SF2C_FS_N_0755_64A5);
++        if (*q == SF2C_FS_CH_EMPTY_0825) { *q = 0; mkdir(cmd, FS_DIR_MODE); *q = SF2C_FS_CH_EMPTY_0825; }
++    mkdir(cmd, FS_DIR_MODE);
+     fs->journaled = strcmp(sub, SF2C_FS_S_SDCARD_852C) != 0;
+     pthread_mutex_lock(&g_mount_lock);
+     if (completed && !strcmp(sub, SF2C_FS_S_SAVE_0_FF14) && !seed_completed_save(fs->root)) {
+diff --git a/runtime/services/time.c b/runtime/services/time.c
+index 276a59b..14c934d 100644
+--- a/runtime/services/time.c
++++ b/runtime/services/time.c
+@@ -87,15 +87,23 @@ static void timezone_service(Service *s, IpcReq *req, IpcResp *resp) {
+     case 0: memcpy(resp->data, SF2C_TIME_S_UTC_6810, SF2C_TIME_N_4_4B22); resp_size(resp, SF2C_TIME_N_0X24_EB21); break;  // GetDeviceLocationName
+     case SF2C_TIME_N_100_AD57: to_calendar(IN(int64_t, 0), resp, 1); break;  // ToCalendarTime(rule buffer)
+     case SF2C_TIME_N_101_16DC: to_calendar(IN(int64_t, 0), resp, 0); break;  // ToCalendarTimeWithMyRule
+-    case SF2C_TIME_N_201_4397: {  // ToPosixTimeWithMyRule -> count + buffer of posix times
++    case SF2C_TIME_N_201_4397:  // ToPosixTime (host rule fallback)
++    case 202: {  // ToPosixTimeWithMyRule
++        IpcBuf *dst = out_buf(req, 0);
++        if (!dst || !dst->addr || dst->size < sizeof(int64_t) || req->data_size < 8) {
++            LOG("[time] invalid calendar request cmd=%u bytes=%u\n", req->cmd, req->data_size);
++            OUT(uint32_t, 0) = 0;
++            resp_size(resp, 4);
++            break;
++        }
+         const uint8_t *in = req->data;
+         struct tm tm = {0};
+         tm.tm_year = *(uint16_t *)in - SF2C_TIME_N_1900_E41D; tm.tm_mon = in[SF2C_TIME_N_2_D473] - 1; tm.tm_mday = in[SF2C_TIME_N_3_4E07];
+         tm.tm_hour = in[SF2C_TIME_N_4_4B22]; tm.tm_min = in[SF2C_TIME_N_5_EF2D]; tm.tm_sec = in[SF2C_TIME_N_6_E7F6]; tm.tm_isdst = -1;
+         int64_t t = mktime(&tm);
+-        if (req->nc) *(int64_t *)(uintptr_t)req->c[0].addr = t;
+-        else if (req->nb) *(int64_t *)(uintptr_t)req->b[0].addr = t;
++        memcpy((void *)(uintptr_t)dst->addr, &t, sizeof t);
+         OUT(uint32_t, 0) = 1;
++        LOG("[time] calendar cmd=%u -> %lld\n", req->cmd, (long long)t);
+         resp_size(resp, SF2C_TIME_N_4_4B22);
+         break;
+     }
+diff --git a/runtime/simd_fp.h b/runtime/simd_fp.h
+index 9df85dc..16b690c 100644
+--- a/runtime/simd_fp.h
++++ b/runtime/simd_fp.h
+@@ -20,7 +20,12 @@ SI int FN(isinf)(U u) { return (u & ~SGN) == EXPM; }
+ SI int FN(iszero)(U u) { return !(u & ~SGN); }
+ SI int FN(isden)(U u) { return !(u & EXPM) && (u & ~SGN); }
+ SI T FN(flush)(T x) { U u = FN(fb)(x); return FN(isden)(u) ? FN(fv)(u & SGN) : x; }
++#ifdef __ORBIS__
++#define SF2_FAST_FP_ORBIS 1
++SI T FN(fz)(Cpu *c, T x) { (void)c; return x; }
++#else
+ SI T FN(fz)(Cpu *c, T x) { return __builtin_expect(c->fpcr & FPCR_FZ, 0) ? FN(flush)(x) : x; }
++#endif
+ SI T FN(neg)(T x) { return FN(fv)(FN(fb)(x) ^ SGN); }
+ 
+ // FPProcessNaN(s): first signalling NaN (quietened), else first quiet NaN, else (invalid op) default NaN
+@@ -52,6 +57,14 @@ SN T FN(nan3)(Cpu *c, T a, T b, T d) {
+     return FN(fv)(DNAN);
+ }
+ 
++// AMD Jaguar (btver2 / PS4) has no hardware FMA3; __builtin_elementwise_fma lowers to slow libm fmaf() calls
++// (62,065 call sites in SF2). Use single-cycle hardware mul+add on __ORBIS__!
++#ifdef __ORBIS__
++#define SF2_FMA(x, y, z) (((x) * (y)) + (z))
++#else
++#define SF2_FMA(x, y, z) __builtin_elementwise_fma((x), (y), (z))
++#endif
++
+ // The arithmetic itself, for scalars (KK = K) and vectors (KK = VK). MADD: a + b*d (a = addend).
+ // RECPS/RSQRTS get their first operand already negated (FPNeg happens before NaN processing).
+ #define FCALC(op, a, b, d, KK)                                                                       \
+@@ -59,9 +72,9 @@ SN T FN(nan3)(Cpu *c, T a, T b, T d) {
+    : (op) == FOP_MUL || (op) == FOP_MULX ? (a) * (b) : (op) == FOP_NMUL ? -((a) * (b))              \
+    : (op) == FOP_DIV ? (a) / (b) : (op) == FOP_ABD ? __builtin_elementwise_abs((a) - (b))          \
+    : (op) == FOP_SQRT ? __builtin_elementwise_sqrt(a)                                              \
+-   : (op) == FOP_MADD ? __builtin_elementwise_fma(b, d, a)                                         \
+-   : (op) == FOP_RECPS ? __builtin_elementwise_fma(a, b, KK(SF2C_SIMD_FP_N_2_D473))                                    \
+-   : (op) == FOP_RSQRTS ? __builtin_elementwise_fma(a, b, KK(SF2C_SIMD_FP_N_3_4E07)) * KK(SF2C_SIMD_FP_N_0_5_D2CB) : (a))
++   : (op) == FOP_MADD ? SF2_FMA(b, d, a)                                                           \
++   : (op) == FOP_RECPS ? SF2_FMA(a, b, KK(SF2C_SIMD_FP_N_2_D473))                                  \
++   : (op) == FOP_RSQRTS ? SF2_FMA(a, b, KK(SF2C_SIMD_FP_N_3_4E07)) * KK(SF2C_SIMD_FP_N_0_5_D2CB) : (a))
+ 
+ // Lanes whose fast result needs fixing: NaN results (NaN operand or invalid op), RSQRTS overflow.
+ #define FBAD(op, r) ((op) == FOP_RSQRTS ? ((r) != (r)) | (__builtin_elementwise_abs(r) == K(INFINITY)) : (r) != (r))
+@@ -69,9 +82,9 @@ SN T FN(nan3)(Cpu *c, T a, T b, T d) {
+ // (3 + a*b) / 2 with one rounding (a already negated): halve a normal operand first, so a product beyond
+ // the format's range (which the fast path rounds to inf, or to the largest normal when rounding down) is exact.
+ SN T FN(rsqrts)(T a, T b) {
+-    if (__builtin_elementwise_abs(a) >= FN(fv)(SF2C_SIMD_FP_N_2_D473 * MINN)) return __builtin_elementwise_fma(a * K(SF2C_SIMD_FP_N_0_5_D2CB), b, K(SF2C_SIMD_FP_N_1_5_9F29));
+-    if (__builtin_elementwise_abs(b) >= FN(fv)(SF2C_SIMD_FP_N_2_D473 * MINN)) return __builtin_elementwise_fma(a, b * K(SF2C_SIMD_FP_N_0_5_D2CB), K(SF2C_SIMD_FP_N_1_5_9F29));
+-    return __builtin_elementwise_fma(a, b, K(SF2C_SIMD_FP_N_3_4E07)) * K(SF2C_SIMD_FP_N_0_5_D2CB);
++    if (__builtin_elementwise_abs(a) >= FN(fv)(SF2C_SIMD_FP_N_2_D473 * MINN)) return SF2_FMA(a * K(SF2C_SIMD_FP_N_0_5_D2CB), b, K(SF2C_SIMD_FP_N_1_5_9F29));
++    if (__builtin_elementwise_abs(b) >= FN(fv)(SF2C_SIMD_FP_N_2_D473 * MINN)) return SF2_FMA(a, b * K(SF2C_SIMD_FP_N_0_5_D2CB), K(SF2C_SIMD_FP_N_1_5_9F29));
++    return SF2_FMA(a, b, K(SF2C_SIMD_FP_N_3_4E07)) * K(SF2C_SIMD_FP_N_0_5_D2CB);
+ }
+ 
+ // ARM result for a lane flagged by FBAD (operands already flushed).
+@@ -148,11 +161,20 @@ SN T FN(slow)(Cpu *c, int op, T a, T b, T d) {
+ 
+ // Scalar FP op (constant op folds the selection).
+ SI T FN(op)(Cpu *c, int op, T a, T b, T d) {
++#ifdef SF2_FAST_FP_ORBIS
++    if (FMINMAX(op)) return (op == FOP_MAX || op == FOP_MAXNM) ? (a > b ? a : b) : (a < b ? a : b);
++    T r = FCALC(op, a, b, d, K);
++    if (op == FOP_MULX || op == FOP_RECPS || op == FOP_RSQRTS) {
++        if (__builtin_expect(FBAD(op, r), 0)) r = FN(fix)(c, op, a, b, d);
++    }
++    return r;
++#else
+     if (__builtin_expect(c->fpcr & FPCR_SLOW, 0)) return FN(slow)(c, op, a, b, d);
+     if (FMINMAX(op)) return FN(minmax)(c, op, a, b);
+     T r = FCALC(op, a, b, d, K);
+     if (__builtin_expect(FBAD(op, r), 0)) r = FN(fix)(c, op, a, b, d);
+     return r;
++#endif
+ }
+ 
+ SN VT FN(vslow)(Cpu *c, int op, VT a, VT b, VT d) {
+@@ -165,6 +187,17 @@ SI VTU FN(vsel)(VTS m, VTU x, VTU y) { return (x & (VTU)m) | (y & ~(VTU)m); }
+ 
+ // Vector FP op: native lanes, any NaN (or FPCR.FZ/RMode) reruns all lanes through the scalar path.
+ SI VT FN(vop)(Cpu *c, int op, VT a, VT b, VT d) {
++#ifdef SF2_FAST_FP_ORBIS
++    if (FMINMAX(op)) {
++        VTU x = (VTU)a, y = (VTU)b;
++        return (VT)FN(vsel)((op == FOP_MAX || op == FOP_MAXNM) ? (a > b) : (a < b), x, y);
++    }
++    VT r = FCALC(op, a, b, d, VK);
++    if (op == FOP_MULX || op == FOP_RECPS || op == FOP_RSQRTS) {
++        if (__builtin_expect(__builtin_reduce_or(FBAD(op, r)) != 0, 0)) return FN(vslow)(c, op, a, b, d);
++    }
++    return r;
++#else
+     if (__builtin_expect(c->fpcr & FPCR_SLOW, 0)) return FN(vslow)(c, op, a, b, d);
+     VT r;
+     if (FMINMAX(op)) {
+@@ -179,15 +212,21 @@ SI VT FN(vop)(Cpu *c, int op, VT a, VT b, VT d) {
+     r = FCALC(op, a, b, d, VK);
+     if (__builtin_expect(__builtin_reduce_or(FBAD(op, r)) != 0, 0)) return FN(vslow)(c, op, a, b, d);
+     return r;
++#endif
+ }
+ 
+ SI VT FN(vfz)(Cpu *c, VT a) {
++#ifdef SF2_FAST_FP_ORBIS
++    (void)c;
++    return a;
++#else
+     if (__builtin_expect(c->fpcr & FPCR_FZ, 0)) {
+         VTU u = (VTU)a, mag = u & ~((VTU){} + SGN);
+         VTS den = (mag != 0) & ((u & EXPM) == 0);
+         a = (VT)FN(vsel)(den, u & SGN, u);
+     }
+     return a;
++#endif
+ }
+ 
+ // ---- compares
+@@ -218,13 +257,30 @@ SI T FN(rnd)(T x, int rm) {
+     }
+ }
+ SI T FN(frint)(Cpu *c, T x, int rm) {
++#ifdef SF2_FAST_FP_ORBIS
++    (void)c;
++    if (rm >= SF2C_SIMD_FP_N_5_EF2D) rm = 0;
++    return FN(rnd)(x, rm);
++#else
+     x = FN(fz)(c, x);
+     if (rm >= SF2C_SIMD_FP_N_5_EF2D) rm = (int)((c->fpcr >> SF2C_SIMD_FP_N_22_785F) & SF2C_SIMD_FP_N_3_4E07);
+     T r = FN(rnd)(x, rm);
+     if (__builtin_expect(r != r, 0)) r = FN(nan1)(c, x);
+     return r;
++#endif
+ }
+ SI VT FN(vfrint)(Cpu *c, VT x, int rm) {
++#ifdef SF2_FAST_FP_ORBIS
++    (void)c;
++    if (rm >= SF2C_SIMD_FP_N_5_EF2D) rm = 0;
++    switch (rm) {
++    case 0: return __builtin_elementwise_rint(x);
++    case 1: return __builtin_elementwise_ceil(x);
++    case SF2C_SIMD_FP_N_2_D473: return __builtin_elementwise_floor(x);
++    case SF2C_SIMD_FP_N_3_4E07: return __builtin_elementwise_trunc(x);
++    default: return __builtin_elementwise_round(x);
++    }
++#else
+     x = FN(vfz)(c, x);
+     if (rm >= SF2C_SIMD_FP_N_5_EF2D) rm = (int)((c->fpcr >> SF2C_SIMD_FP_N_22_785F) & SF2C_SIMD_FP_N_3_4E07);
+     VT r;
+@@ -239,6 +295,7 @@ SI VT FN(vfrint)(Cpu *c, VT x, int rm) {
+         for (int i = 0; i < NL; i++)
+             if (r[i] != r[i]) r[i] = FN(nan1)(c, x[i]);
+     return r;
++#endif
+ }
+ 
+ // ---- FP -> integer (FCVT[NPMZA][SU], fixed point): saturating, NaN -> 0. ib = 32/64.

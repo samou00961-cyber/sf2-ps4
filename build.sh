@@ -15,6 +15,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Set this to your GitHub repo once published (e.g. "username/sf2-ps4")
 GITHUB_REPO="${GITHUB_REPO:-samou00961-cyber/sf2-ps4}"
+RUNTIME_VERSION="0.2.0"
 RUNTIME_TAG="${RUNTIME_TAG:-latest}"
 if [ "$RUNTIME_TAG" = "latest" ]; then
     DEFAULT_URL="https://github.com/${GITHUB_REPO}/releases/latest/download/sf2-ps4-runtime.tar.gz"
@@ -26,7 +27,7 @@ RUNTIME_URL="${RUNTIME_URL:-$DEFAULT_URL}"
 TITLE="Shadow Fight 2"
 TITLE_ID="SFTW00001"
 CONTENT_ID="IV0000-${TITLE_ID}_00-SF2RECOMPS400000"
-VERSION="${VERSION:-00.01}"
+VERSION="${VERSION:-00.02}"
 JOBS="${JOBS:-$(nproc)}"
 
 PS4_PAID="0x3800000000000035"
@@ -55,10 +56,15 @@ echo "=== Using CC=$CC  LD=$LD  JOBS=$JOBS ==="
 # ---- 2. Fetch or unpack prebuilt open-source PS4 runtime bundle ----
 RT_CACHE="$ROOT/.runtime"
 RT="$RT_CACHE/sf2-ps4-runtime"
-if [ ! -f "$RT/lib/libsf2_ps4_runtime.a" ]; then
+CACHED_VER="$(cat "$RT/VERSION" 2>/dev/null || true)"
+if [ ! -f "$RT/lib/libsf2_ps4_runtime.a" ] || [ "$CACHED_VER" != "$RUNTIME_VERSION" ]; then
+    if [ -d "$RT" ]; then
+        echo "=== Refreshing cached PS4 runtime (${CACHED_VER:-old} -> ${RUNTIME_VERSION}) ==="
+        rm -rf "$RT"
+    fi
     mkdir -p "$RT_CACHE"
     TAR_LOCAL=""
-    for cand in "$ROOT/sf2-ps4-runtime.tar.gz" "$ROOT/out/sf2-ps4-runtime.tar.gz" "$RT_CACHE/sf2-ps4-runtime.tar.gz"; do
+    for cand in "$ROOT/sf2-ps4-runtime.tar.gz" "$ROOT/out/sf2-ps4-runtime.tar.gz"; do
         if [ -f "$cand" ]; then
             TAR_LOCAL="$cand"
             break
@@ -70,9 +76,12 @@ if [ ! -f "$RT/lib/libsf2_ps4_runtime.a" ]; then
             echo "Either place sf2-ps4-runtime.tar.gz in this folder or set RUNTIME_URL=<url>." >&2
             exit 1
         fi
-        TAR_LOCAL="$RT_CACHE/sf2-ps4-runtime.tar.gz"
-        echo "=== Downloading prebuilt PS4 runtime from $RUNTIME_URL ==="
-        curl -fSL --progress-bar "$RUNTIME_URL" -o "$TAR_LOCAL"
+        TAR_LOCAL="$RT_CACHE/sf2-ps4-runtime-${RUNTIME_VERSION}.tar.gz"
+        if [ ! -f "$TAR_LOCAL" ]; then
+            echo "=== Downloading prebuilt PS4 runtime v${RUNTIME_VERSION} from $RUNTIME_URL ==="
+            curl -fSL --progress-bar "$RUNTIME_URL" -o "${TAR_LOCAL}.tmp"
+            mv -f "${TAR_LOCAL}.tmp" "$TAR_LOCAL"
+        fi
     else
         echo "=== Using local runtime bundle: $TAR_LOCAL ==="
     fi
@@ -139,14 +148,18 @@ fi
 # ---- 4. Compile game/gen/*.c -> .o in parallel ----
 WORK="$ROOT/build"
 OBJ_DIR="$WORK/obj"
+if [ "$(cat "$OBJ_DIR/.runtime_version" 2>/dev/null || true)" != "$RUNTIME_VERSION" ]; then
+    rm -rf "$OBJ_DIR"
+fi
 mkdir -p "$OBJ_DIR/main" "$OBJ_DIR/sdk"
+echo "$RUNTIME_VERSION" > "$OBJ_DIR/.runtime_version"
 
 COMMON_CFLAGS=(
     -target x86_64-pc-freebsd12-elf
     -D_GNU_SOURCE -D__PS4__ -D__OPENORBIS__ -D__ORBIS__
     -DPS4 -D__BSD_VISIBLE -D_BSD_SOURCE
     -DSF2_MOVIE_SDL_PROCESS=1 -DSF2_PLATFORM_PS4=1 -DNDEBUG
-    -fPIC -funwind-tables -march=btver2 -mcx16
+    -fPIC -funwind-tables -march=btver2 -mcx16 -fno-math-errno -fno-trapping-math
     -fno-strict-aliasing -fvisibility=hidden
     -Wno-return-type -Wno-unused-label -Wno-unused-command-line-argument
     -isystem "$RT/include/libc-overlay"
@@ -157,11 +170,12 @@ COMMON_CFLAGS=(
     -I"$ROOT/ps4"
 )
 
-# Monolithic generated chunks that stall Clang -O1: compile at -O0
-SLOW_REGEX='^(main_047|main_048|main_183|main_188|main_526|main_662|main_673|main_704|main_715|main_735|main_739|main_746|main_759|main_770|sdk_090)\.c$'
+# Monolithic generated chunks that stall Clang -O1: compile at -O0; mid-large Unity chunks at -O1
+SLOW_REGEX='^(main_048|main_183|main_188|main_526|main_673|main_715|main_746|main_770|sdk_090)\.c$'
+O1_REGEX='^(main_047|main_662|main_704|main_735|main_739|main_759)\.c$'
 
 echo "=== Compiling generated game C files ($GEN_DIR) ==="
-export CC OBJ_DIR SLOW_REGEX
+export CC OBJ_DIR SLOW_REGEX O1_REGEX
 CFLAGS_STR="$(printf '%q ' "${COMMON_CFLAGS[@]}")"
 export CFLAGS_STR
 
@@ -179,18 +193,26 @@ compile_one() {
         eval "$CC $CFLAGS_STR -O0 -c \"\$src\" -o \"\$obj\""
         return $?
     fi
+    local opt="-O2"
+    if [[ "$base" =~ $O1_REGEX ]]; then
+        opt="-O1"
+    fi
     local tmp="${obj}.tmp.$$"
-    # 120s safety cap: normal chunks finish in <5s at -O1, keeping eboot.bin ~287 MiB;
-    # only truly pathological chunks fall back to -O0 so builds never hang.
+    # Automatic -O2 (35s) -> -O1 (45s) -> -O0 fallback: max speed on 97%+ of chunks, zero hangs.
     # shellcheck disable=SC2086
-    if timeout 120 bash -c "$CC $CFLAGS_STR -O1 -c \"\$1\" -o \"\$2\"" _ "$src" "$tmp"; then
+    if timeout 35 bash -c "$CC $CFLAGS_STR $opt -c \"\$1\" -o \"\$2\"" _ "$src" "$tmp"; then
         mv -f "$tmp" "$obj"
     else
         local rc=$?
         rm -f "$tmp"
         if [ "$rc" -eq 124 ]; then
-            # shellcheck disable=SC2086
-            eval "$CC $CFLAGS_STR -O0 -c \"\$src\" -o \"\$obj\""
+            if [ "$opt" = "-O2" ] && timeout 45 bash -c "$CC $CFLAGS_STR -O1 -c \"\$1\" -o \"\$2\"" _ "$src" "$tmp"; then
+                mv -f "$tmp" "$obj"
+            else
+                rm -f "$tmp"
+                # shellcheck disable=SC2086
+                eval "$CC $CFLAGS_STR -O0 -c \"\$src\" -o \"\$obj\""
+            fi
         else
             return "$rc"
         fi
@@ -306,4 +328,25 @@ mkdir -p "$OUT_DIR"
 )
 cp "$STAGE/${CONTENT_ID}.pkg" "$OUT_DIR/${CONTENT_ID}.pkg"
 ls -lh "$OUT_DIR/${CONTENT_ID}.pkg"
+
+# Optional: build official SF2 boot splash pack from user's own romfs.img if present
+if [ -f "$ROOT/tools/gen_boot_splash.py" ] && [ ! -f "$OUT_DIR/boot_splash.bin" ]; then
+    ROMFS_CAND=""
+    for rc in \
+        "$INPUT_DIR" \
+        "${INPUT_DIR:+$(dirname "$INPUT_DIR")}" \
+        "$ROOT/dump" \
+        "$ROOT/dump/update" \
+        "$ROOT/game/extracted/update"; do
+        if [ -n "$rc" ] && { [ -f "$rc/romfs.img" ] || [ -f "$rc/romfs/Data/sharedassets0.assets" ]; }; then
+            ROMFS_CAND="$rc"
+            break
+        fi
+    done
+    if [ -n "$ROMFS_CAND" ] && python3 -c "import UnityPy, PIL" >/dev/null 2>&1; then
+        echo "=== Generating native boot splash pack from your RomFS ==="
+        python3 "$ROOT/tools/gen_boot_splash.py" --extracted "$ROMFS_CAND" --ini "$ROOT/ps4/sf2recomp_ps4.ini" --out "$OUT_DIR/boot_splash.bin" || true
+    fi
+fi
+
 echo "=== DONE: $OUT_DIR/${CONTENT_ID}.pkg ==="

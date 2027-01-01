@@ -5,6 +5,23 @@ project(sf2_ps4 C CXX ASM)
 set(PS4_KIT_NETFS OFF CACHE BOOL "Disable SMB/NFS netfs (no libsmb2/libnfs needed)" FORCE)
 include($ENV{HOME}/ps4-kit/ps4-kit.cmake)
 
+# Fold sf2recomp's custom HLE registry sections (resets, hle_impls, services) into .data:
+# PacBrew create-fself ignores orphan WA sections between .data and .bss when computing the RW
+# PT_LOAD p_filesz/p_memsz, truncating the tail of .bss and causing OrbisOS rtld PRX_INVALID_IMAGE
+# (reloc_non_plt failure) whenever an R_X86_64_RELATIVE relocation targets late .bss symbols.
+if (DEFINED PS4_LINK_SCRIPT AND EXISTS "${PS4_LINK_SCRIPT}")
+    file(READ "${PS4_LINK_SCRIPT}" _sf2_link_text)
+    # PacBrew create-fself forces PT_TLS p_align=0x20; aligning only the END of .tls
+    # leaves p_memsz % 0x20 == 0x10 whenever .tls starts at an odd 0x10 boundary,
+    # shifting EVERY TLS variable by -16 B on OrbisOS (crash at guest_call dcache=NULL).
+    # Align BOTH start and end of .tls to 0x40 so p_memsz is ALWAYS a multiple of 0x40.
+    string(REPLACE ".tls : {" ".tls : ALIGN(0x40) {" _sf2_link_text "${_sf2_link_text}")
+    string(REPLACE "*(.data .data.*)"
+        "*(.data .data.*)\n\t\t. = ALIGN(8);\n\t\tPROVIDE(__start_resets = .);\n\t\tKEEP(*(resets))\n\t\tPROVIDE(__stop_resets = .);\n\t\t. = ALIGN(8);\n\t\tPROVIDE(__start_hle_impls = .);\n\t\tKEEP(*(hle_impls))\n\t\tPROVIDE(__stop_hle_impls = .);\n\t\t. = ALIGN(8);\n\t\tPROVIDE(__start_services = .);\n\t\tKEEP(*(services))\n\t\tPROVIDE(__stop_services = .);"
+        _sf2_link_text "${_sf2_link_text}")
+    file(WRITE "${PS4_LINK_SCRIPT}" "${_sf2_link_text}")
+endif ()
+
 set(SF2_SRC "$ENV{HOME}/sf2recomp-ps4" CACHE PATH "Path to bipinkrish/sf2recomp clone")
 set(SF2_DEPS "$ENV{HOME}/sf2-ps4-deps" CACHE PATH "Path to glslang/VMA/stb deps")
 set(SF2_GEN_DIR "${SF2_SRC}/game/gen" CACHE PATH "Path to generated Switch C code (main/, sdk/)")
@@ -35,6 +52,7 @@ set(SF2_ALL_RT_C
     ${SF2_RT_VK_C}
     ${SF2_RT_UI}
     ${SF2_PS4_DIR}/sf2_platform_ps4.c
+    ${SF2_PS4_DIR}/sf2_boot_splash.c
 )
 
 # ---- Optional generated game code (or stub for runtime-only validation)
@@ -56,7 +74,7 @@ add_library(sf2_ps4_shims STATIC
     ${SF2_PS4_DIR}/sdl3_ps4.cpp
 )
 target_compile_features(sf2_ps4_shims PRIVATE cxx_std_17)
-target_compile_options(sf2_ps4_shims PRIVATE -O2 -march=btver2 -mcx16)
+target_compile_options(sf2_ps4_shims PRIVATE -O2 -march=btver2 -mcx16 -fno-math-errno -fno-trapping-math)
 target_include_directories(sf2_ps4_shims PUBLIC
     ${SF2_PS4_DIR}/sdl3
     ${SF2_PS4_DIR}
@@ -75,20 +93,37 @@ add_executable(sf2_ps4
 )
 
 set_source_files_properties(${SF2_ALL_RT_C} PROPERTIES
-    COMPILE_OPTIONS "-O2;-march=btver2;-mcx16;-fno-strict-aliasing;-Wall;-Wno-unused-function;-Wno-format;-Wno-unused-variable"
+    COMPILE_OPTIONS "-O2;-march=btver2;-mcx16;-fno-math-errno;-fno-trapping-math;-fno-strict-aliasing;-Wall;-Wno-unused-function;-Wno-format;-Wno-unused-variable"
 )
 set_source_files_properties(${SF2_RT_VK_CPP} PROPERTIES
-    COMPILE_OPTIONS "-O2;-march=btver2;-mcx16;-std=c++17;-fno-strict-aliasing;-Wall;-Wno-unused-function;-Wno-format"
+    COMPILE_OPTIONS "-O2;-march=btver2;-mcx16;-fno-math-errno;-fno-trapping-math;-std=c++17;-fno-strict-aliasing;-Wall;-Wno-unused-function;-Wno-format"
 )
 if (NOT SF2_NO_GAME_GEN)
-    set_source_files_properties(${SF2_GEN_SRC} PROPERTIES
-        COMPILE_OPTIONS "-O1;-march=btver2;-mcx16;-fno-strict-aliasing;-Wno-return-type;-Wno-unused-label;-Wno-unused-command-line-argument;-fvisibility=hidden"
+    set_target_properties(sf2_ps4 PROPERTIES
+        C_COMPILER_LAUNCHER "bash;${CMAKE_CURRENT_SOURCE_DIR}/tools/sf2_cc_opt.sh"
     )
-    # Match upstream Makefile: monolithic functions stall Clang optimizer; build at -O0.
+    set_source_files_properties(${SF2_GEN_SRC} PROPERTIES
+        COMPILE_OPTIONS "-O2;-march=btver2;-mcx16;-fno-math-errno;-fno-trapping-math;-fno-strict-aliasing;-Wno-return-type;-Wno-unused-label;-Wno-unused-command-line-argument;-fvisibility=hidden"
+    )
+    # Large native C++ Unity engine chunks that compile quickly at -O1 (~1-25s) but stall -O2.
+    set(SF2_O1_NAMES
+        main_047.c main_662.c main_704.c main_735.c main_739.c main_759.c
+    )
+    set(SF2_O1_FILES)
+    foreach (_name IN LISTS SF2_O1_NAMES)
+        if (EXISTS "${SF2_GEN_DIR}/main/${_name}")
+            list(APPEND SF2_O1_FILES "${SF2_GEN_DIR}/main/${_name}")
+        endif ()
+    endforeach ()
+    if (SF2_O1_FILES)
+        set_source_files_properties(${SF2_O1_FILES} PROPERTIES
+            COMPILE_OPTIONS "-O1;-march=btver2;-mcx16;-fno-math-errno;-fno-trapping-math;-fno-strict-aliasing;-Wno-return-type;-Wno-unused-label;-Wno-unused-command-line-argument;-fvisibility=hidden"
+        )
+    endif ()
+    # Truly monolithic CFG chunks that stall Clang -O1: keep at -O0.
     set(SF2_SLOW_NAMES
-        main_047.c main_048.c main_183.c main_188.c main_526.c
-        main_662.c main_673.c main_704.c main_715.c main_735.c
-        main_746.c main_759.c main_770.c sdk_090.c
+        main_048.c main_183.c main_188.c main_526.c
+        main_673.c main_715.c main_746.c main_770.c sdk_090.c
     )
     set(SF2_SLOW_FILES)
     foreach (_name IN LISTS SF2_SLOW_NAMES)
@@ -101,7 +136,7 @@ if (NOT SF2_NO_GAME_GEN)
     endforeach ()
     if (SF2_SLOW_FILES)
         set_source_files_properties(${SF2_SLOW_FILES} PROPERTIES
-            COMPILE_OPTIONS "-O0;-march=btver2;-mcx16;-fno-strict-aliasing;-Wno-return-type;-Wno-unused-label;-Wno-unused-command-line-argument;-fvisibility=hidden"
+            COMPILE_OPTIONS "-O0;-march=btver2;-mcx16;-fno-math-errno;-fno-trapping-math;-fno-strict-aliasing;-Wno-return-type;-Wno-unused-label;-Wno-unused-command-line-argument;-fvisibility=hidden"
         )
     endif ()
 endif ()

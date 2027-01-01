@@ -17,6 +17,7 @@ game/
 extracted/
 romfs/
 exefs/
+ps4/sf2_boot_splash_data.h
 *.nsp
 *.xci
 *.nca

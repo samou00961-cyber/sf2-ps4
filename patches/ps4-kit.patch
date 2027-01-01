@@ -1,3 +1,103 @@
+diff --git a/gpu/build-mesa.sh b/gpu/build-mesa.sh
+old mode 100644
+new mode 100755
+diff --git a/gpu/build-vkd3d.sh b/gpu/build-vkd3d.sh
+old mode 100644
+new mode 100755
+diff --git a/gpu/ps4_vk_wsi.cpp b/gpu/ps4_vk_wsi.cpp
+index d85495e..86fdbcc 100644
+--- a/gpu/ps4_vk_wsi.cpp
++++ b/gpu/ps4_vk_wsi.cpp
+@@ -140,6 +140,7 @@ std::mutex g_present_lock;
+ // timeline semaphores (kept in submits; every other semaphore is dropped)
+ std::shared_mutex g_timeline_lock;
+ std::unordered_set<VkSemaphore> g_timelines;
++std::atomic<VkSemaphore> g_fast_timeline{VK_NULL_HANDLE};
+ 
+ // options
+ std::atomic<void (*)(const char*)> g_log_hook{nullptr};
+@@ -169,7 +170,8 @@ void log(const char* fmt, ...) {
+ // crash that leaves no crash.log (the system ending the app) says which call it was. The first frames only.
+ std::atomic<int> g_steps{0};
+ void step(const char* fmt, ...) {
+-    if (!ps4_boot_trace || g_steps.fetch_add(1, std::memory_order_relaxed) >= g_max_steps.load()) return;
++    const int max_s = g_max_steps.load(std::memory_order_relaxed);
++    if (!ps4_boot_trace || g_steps.load(std::memory_order_relaxed) >= max_s || g_steps.fetch_add(1, std::memory_order_relaxed) >= max_s) return;
+     char line[256];
+     va_list ap;
+     va_start(ap, fmt);
+@@ -958,6 +960,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateSemaphore(VkDevice device, const VkSemaphor
+             reinterpret_cast<const VkSemaphoreTypeCreateInfo*>(p)->semaphoreType == VK_SEMAPHORE_TYPE_TIMELINE) {
+             std::unique_lock lk(g_timeline_lock);
+             g_timelines.insert(*semaphore);
++            g_fast_timeline.store(*semaphore, std::memory_order_release);
+         }
+     return r;
+ }
+@@ -967,11 +970,17 @@ VKAPI_ATTR void VKAPI_CALL DestroySemaphore(VkDevice device, VkSemaphore semapho
+     {
+         std::unique_lock lk(g_timeline_lock);
+         g_timelines.erase(semaphore);
++        if (g_fast_timeline.load(std::memory_order_relaxed) == semaphore) {
++            g_fast_timeline.store(g_timelines.empty() ? VK_NULL_HANDLE : *g_timelines.begin(),
++                                  std::memory_order_release);
++        }
+     }
+     device_fn<PFN_vkDestroySemaphore>(device, "vkDestroySemaphore")(device, semaphore, alloc);
+ }
+ 
+ bool is_timeline(VkSemaphore s) {
++    if (!s) return false;
++    if (__builtin_expect(s == g_fast_timeline.load(std::memory_order_acquire), 1)) return true;
+     std::shared_lock lk(g_timeline_lock);
+     return g_timelines.count(s) != 0;
+ }
+@@ -1030,10 +1039,41 @@ VKAPI_ATTR VkResult VKAPI_CALL QueueSubmit(VkQueue queue, uint32_t count, const
+ VKAPI_ATTR VkResult VKAPI_CALL QueueSubmit2(VkQueue queue, uint32_t count, const VkSubmitInfo2* submits,
+                                             VkFence fence) {
+     PFN_vkQueueSubmit2 real = g_queue_submit2.load(std::memory_order_acquire);
+-    bool any = false;
+-    for (uint32_t k = 0; k < count && !any; k++)
+-        any = submits[k].waitSemaphoreInfoCount || submits[k].signalSemaphoreInfoCount;
+-    if (!any) return real(queue, count, submits, fence);
++    uint32_t total_sems = 0;
++    for (uint32_t k = 0; k < count; k++)
++        total_sems += submits[k].waitSemaphoreInfoCount + submits[k].signalSemaphoreInfoCount;
++    if (!total_sems) return real(queue, count, submits, fence);
++
++    /* Fast zero-allocation stack path covers 99.9% of submits (count <= 4, <= 16 semaphores). */
++    if (__builtin_expect(count <= 4 && total_sems <= 16, 1)) {
++        VkSubmitInfo2 s_copy[4];
++        VkSemaphoreSubmitInfo s_sems[16];
++        uint32_t sp = 0;
++        for (uint32_t k = 0; k < count; k++) {
++            s_copy[k] = submits[k];
++            uint32_t w0 = sp;
++            for (uint32_t w = 0; w < submits[k].waitSemaphoreInfoCount; w++)
++                if (is_timeline(submits[k].pWaitSemaphoreInfos[w].semaphore))
++                    s_sems[sp++] = submits[k].pWaitSemaphoreInfos[w];
++            s_copy[k].waitSemaphoreInfoCount = sp - w0;
++            s_copy[k].pWaitSemaphoreInfos = (sp > w0) ? &s_sems[w0] : nullptr;
++
++            uint32_t s0 = sp;
++            for (uint32_t s = 0; s < submits[k].signalSemaphoreInfoCount; s++)
++                if (is_timeline(submits[k].pSignalSemaphoreInfos[s].semaphore))
++                    s_sems[sp++] = submits[k].pSignalSemaphoreInfos[s];
++            s_copy[k].signalSemaphoreInfoCount = sp - s0;
++            s_copy[k].pSignalSemaphoreInfos = (sp > s0) ? &s_sems[s0] : nullptr;
++
++            step("wsi: QueueSubmit2 [%u] %u command buffers, waits %u of %u kept, signals %u of %u kept, fence %d", k,
++                 submits[k].commandBufferInfoCount, s_copy[k].waitSemaphoreInfoCount, submits[k].waitSemaphoreInfoCount,
++                 s_copy[k].signalSemaphoreInfoCount, submits[k].signalSemaphoreInfoCount, fence ? 1 : 0);
++        }
++        VkResult r = real(queue, count, s_copy, fence);
++        step("wsi: QueueSubmit2 = %d", int(r));
++        return r;
++    }
++
+     std::vector<VkSubmitInfo2> copy(submits, submits + count);
+     std::vector<std::vector<VkSemaphoreSubmitInfo>> sems(count * 2);
+     for (uint32_t k = 0; k < count; k++) {
 diff --git a/ps4-kit.cmake b/ps4-kit.cmake
 index fac6b6e..5078d23 100644
 --- a/ps4-kit.cmake
@@ -12,6 +112,90 @@ index fac6b6e..5078d23 100644
  file(WRITE ${PS4_LINK_SCRIPT} "${PS4_LINK_SCRIPT_TEXT}")
  string(REPLACE "${PS4_LINK_SCRIPT_IN}" "${PS4_LINK_SCRIPT}" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
  if (NOT CMAKE_EXE_LINKER_FLAGS MATCHES "ps4-link.x")
+diff --git a/runtime/ps4_fileat.cpp b/runtime/ps4_fileat.cpp
+index 7a152b5..704da7c 100644
+--- a/runtime/ps4_fileat.cpp
++++ b/runtime/ps4_fileat.cpp
+@@ -397,12 +397,64 @@ extern "C" int __wrap_close(int fd) {
+     return __real_close(fd);
+ }
+ 
++// Convert FreeBSD 9 / OrbisOS kernel struct stat (120 B, mode_t=u16, st_size@72, st_blocks@80)
++// to OpenOrbis bits/stat.h layout (128 B, mode_t=u32, st_size@80, st_blocks@88).
++static void fixOrbisStat(struct stat* st) {
++    struct OrbisStat {
++        uint32_t st_dev;
++        uint32_t st_ino;
++        uint16_t st_mode;
++        uint16_t st_nlink;
++        uint32_t st_uid;
++        uint32_t st_gid;
++        uint32_t st_rdev;
++        struct timespec st_atim;
++        struct timespec st_mtim;
++        struct timespec st_ctim;
++        int64_t st_size;
++        int64_t st_blocks;
++        uint32_t st_blksize;
++        uint32_t st_flags;
++        uint32_t st_gen;
++        int32_t st_lspare;
++        struct timespec st_birthtim;
++    };
++    static_assert(sizeof(OrbisStat) == 120, "OrbisOS stat must be 120 B");
++    static_assert(offsetof(OrbisStat, st_size) == 72, "OrbisOS st_size must be at 72");
++    if (!st || sizeof(struct stat) != 128 || offsetof(struct stat, st_size) != 80)
++        return;
++    OrbisStat raw;
++    memcpy(&raw, st, sizeof(raw));
++    memset(st, 0, sizeof(*st));
++    st->st_dev = raw.st_dev;
++    st->st_ino = raw.st_ino;
++    st->st_mode = raw.st_mode;
++    st->st_nlink = raw.st_nlink;
++    st->st_uid = raw.st_uid;
++    st->st_gid = raw.st_gid;
++    st->st_rdev = raw.st_rdev;
++    st->st_atim = raw.st_atim;
++    st->st_mtim = raw.st_mtim;
++    st->st_ctim = raw.st_ctim;
++    st->st_size = raw.st_size;
++    st->st_blocks = raw.st_blocks;
++    st->st_blksize = raw.st_blksize;
++    st->st_flags = raw.st_flags;
++    st->st_gen = raw.st_gen;
++    st->st_birthtim = raw.st_birthtim;
++}
++
+ extern "C" int __wrap_stat(const char* path, struct stat* st) {
+     std::string keep;
+     const char* full = kernelPath(path, keep);
+     if (!full)
+         return -1;
+-    return ps4_netfs_is_path(full) ? ps4_netfs_stat(full, st) : __real_stat(full, st);
++    if (ps4_netfs_is_path(full))
++        return ps4_netfs_stat(full, st);
++    const int rc = __real_stat(full, st);
++    if (rc == 0)
++        fixOrbisStat(st);
++    return rc;
+ }
+ 
+ // (the shares have no links: their stat is their lstat)
+@@ -411,7 +463,12 @@ extern "C" int __wrap_lstat(const char* path, struct stat* st) {
+     const char* full = kernelPath(path, keep);
+     if (!full)
+         return -1;
+-    return ps4_netfs_is_path(full) ? ps4_netfs_stat(full, st) : __real_lstat(full, st);
++    if (ps4_netfs_is_path(full))
++        return ps4_netfs_stat(full, st);
++    const int rc = __real_lstat(full, st);
++    if (rc == 0)
++        fixOrbisStat(st);
++    return rc;
+ }
+ 
+ namespace {
 diff --git a/runtime/ps4_profile.cpp b/runtime/ps4_profile.cpp
 index 1423cc2..f92a1d0 100644
 --- a/runtime/ps4_profile.cpp
@@ -111,3 +295,45 @@ index 64d714e..647b48f 100644
 +  store16(p + n - 16, v);
    return dst;
  }
+diff --git a/samples/kit-test/build.sh b/samples/kit-test/build.sh
+old mode 100644
+new mode 100755
+diff --git a/scripts/build-pkgtool.sh b/scripts/build-pkgtool.sh
+old mode 100644
+new mode 100755
+diff --git a/scripts/crashlog.sh b/scripts/crashlog.sh
+old mode 100644
+new mode 100755
+diff --git a/scripts/diag-env.sh b/scripts/diag-env.sh
+old mode 100644
+new mode 100755
+diff --git a/scripts/make-pkg.sh b/scripts/make-pkg.sh
+old mode 100644
+new mode 100755
+diff --git a/scripts/profile.sh b/scripts/profile.sh
+old mode 100644
+new mode 100755
+diff --git a/scripts/seed-build-tree.sh b/scripts/seed-build-tree.sh
+old mode 100644
+new mode 100755
+diff --git a/scripts/upload.sh b/scripts/upload.sh
+old mode 100644
+new mode 100755
+diff --git a/toolchain/build-libcxx.sh b/toolchain/build-libcxx.sh
+old mode 100644
+new mode 100755
+diff --git a/toolchain/build-runtime.sh b/toolchain/build-runtime.sh
+old mode 100644
+new mode 100755
+diff --git a/toolchain/env.sh b/toolchain/env.sh
+old mode 100644
+new mode 100755
+diff --git a/toolchain/patch-crt1.sh b/toolchain/patch-crt1.sh
+old mode 100644
+new mode 100755
+diff --git a/toolchain/prepare-sysroot.sh b/toolchain/prepare-sysroot.sh
+old mode 100644
+new mode 100755
+diff --git a/toolchain/ucontext-overlay.sh b/toolchain/ucontext-overlay.sh
+old mode 100644
+new mode 100755

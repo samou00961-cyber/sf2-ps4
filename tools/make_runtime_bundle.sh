@@ -15,11 +15,14 @@ OPENORBIS="${OPENORBIS:-/opt/pacbrew/ps4/openorbis}"
 OO_PKG="${OO_PKG:-/opt/OpenOrbis/OpenOrbis/PS4Toolchain}"
 OO_SSL="${OO_SSL:-/opt/OpenOrbis/libssl11}"
 OUT_TAR="${1:-$SRC_DIR/out/sf2-ps4-runtime.tar.gz}"
+RUNTIME_VERSION="${RUNTIME_VERSION:-0.2.0}"
 
 AR="${AR:-llvm-ar-21}"
 STRIP="${STRIP:-llvm-strip-21}"
+NM="${NM:-llvm-nm-21}"
 command -v "$AR" >/dev/null 2>&1 || AR="llvm-ar"
 command -v "$STRIP" >/dev/null 2>&1 || STRIP="llvm-strip"
+command -v "$NM" >/dev/null 2>&1 || NM="llvm-nm"
 
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
@@ -157,6 +160,16 @@ fi
 if [ -f "$SF2_SRC/assets/sf2recomp-readme.png" ]; then
     cp "$SF2_SRC/assets/sf2recomp-readme.png" "$RT/pkg/default_icon0.png"
 fi
+echo "$RUNTIME_VERSION" > "$RT/VERSION"
+
+echo "=== 6b. BYOD cleanliness check (zero game code or embedded game art) ==="
+BAD_SYMS="$("$NM" "$RT/lib/libsf2_ps4_runtime.a" 2>/dev/null | grep -E ' (main_table|sdk_table|k_sf2_boot_bg_jpg|k_sf2_boot_digits_png)$' || true)"
+if [ -n "$BAD_SYMS" ]; then
+    echo "ERROR: Forbidden game symbol found in libsf2_ps4_runtime.a:" >&2
+    echo "$BAD_SYMS" >&2
+    exit 1
+fi
+echo "  BYOD cleanliness check PASSED."
 
 echo "=== 7. Scrubbing build-host username from binary __FILE__ paths & privacy check ==="
 HOST_USER="$(whoami)"

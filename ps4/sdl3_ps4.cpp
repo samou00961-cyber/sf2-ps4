@@ -36,6 +36,8 @@
 
 #include "ps4_vk_wsi.h"
 
+extern "C" uint64_t sf2_boot_flips(void) { return ps4kit::flip_count(); }
+
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_PNG
 #include "stb_image.h"
@@ -121,18 +123,11 @@ void SDL_DelayPrecise(Uint64 ns) {
 /* ------------------------------------------------------------------------- */
 
 static std::mutex g_ev_mu;
-static pthread_cond_t g_ev_cv = PTHREAD_COND_INITIALIZER;
-static pthread_mutex_t g_ev_cv_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::deque<SDL_Event> g_events;
 
 static void push_event_internal(const SDL_Event &ev) {
-    {
-        std::lock_guard<std::mutex> lk(g_ev_mu);
-        if (g_events.size() < 512) g_events.push_back(ev);
-    }
-    pthread_mutex_lock(&g_ev_cv_mu);
-    pthread_cond_signal(&g_ev_cv);
-    pthread_mutex_unlock(&g_ev_cv_mu);
+    std::lock_guard<std::mutex> lk(g_ev_mu);
+    if (g_events.size() < 512) g_events.push_back(ev);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -266,6 +261,11 @@ static std::mutex g_pad_mu;
 static PadSlot g_pads[kMaxPads];
 static bool g_pad_subsys_init = false;
 static std::atomic<uint64_t> g_last_pad_scan_ns{0};
+static uint64_t g_last_user_scan_ns = 0;
+static int32_t g_cached_uids[kMaxPads] = {
+    ORBIS_USER_SERVICE_USER_ID_INVALID, ORBIS_USER_SERVICE_USER_ID_INVALID,
+    ORBIS_USER_SERVICE_USER_ID_INVALID, ORBIS_USER_SERVICE_USER_ID_INVALID
+};
 
 static Sint16 stick_to_s16(uint8_t v) {
     int d = ((int)v - 128) * 257;
@@ -293,17 +293,23 @@ static void init_pad_subsystem_locked(void) {
 
 static void scan_pads_locked(bool emit_events) {
     init_pad_subsystem_locked();
-    OrbisUserServiceLoginUserIdList list;
-    memset(&list, 0xFF, sizeof list);
-    if (sceUserServiceGetLoginUserIdList(&list) != 0) {
-        int32_t init_user = ORBIS_USER_SERVICE_USER_ID_INVALID;
-        if (sceUserServiceGetInitialUser(&init_user) == 0 && init_user != ORBIS_USER_SERVICE_USER_ID_INVALID) {
-            list.userId[0] = init_user;
+    uint64_t now = mono_ns();
+    /* Refresh logged-in user list at most once per second (was 250 Hz syscall storm!) */
+    if (!g_last_user_scan_ns || (now - g_last_user_scan_ns) >= 1000000000ull) {
+        g_last_user_scan_ns = now;
+        OrbisUserServiceLoginUserIdList list;
+        memset(&list, 0xFF, sizeof list);
+        if (sceUserServiceGetLoginUserIdList(&list) != 0) {
+            int32_t init_user = ORBIS_USER_SERVICE_USER_ID_INVALID;
+            if (sceUserServiceGetInitialUser(&init_user) == 0 && init_user != ORBIS_USER_SERVICE_USER_ID_INVALID) {
+                list.userId[0] = init_user;
+            }
         }
+        for (int i = 0; i < kMaxPads; i++) g_cached_uids[i] = list.userId[i];
     }
 
     for (int i = 0; i < kMaxPads; i++) {
-        int32_t uid = list.userId[i];
+        int32_t uid = g_cached_uids[i];
         PadSlot &s = g_pads[i];
         if (uid != ORBIS_USER_SERVICE_USER_ID_INVALID && uid != s.user_id) {
             if (s.handle >= 0) {
@@ -327,6 +333,8 @@ static void scan_pads_locked(bool emit_events) {
 
         if (now_conn && !s.connected) {
             s.connected = true;
+            fprintf(stderr, "[ps4-pad] DualShock 4 connected: slot=%d uid=0x%x handle=%d\n",
+                    i, (unsigned)s.user_id, s.handle);
             if (emit_events) {
                 SDL_Event ev = {};
                 ev.gdevice.type = SDL_EVENT_GAMEPAD_ADDED;
@@ -350,7 +358,7 @@ static void scan_pads_locked(bool emit_events) {
         if (!now_conn) continue;
 
         /* Update rumble expiry */
-        if (s.vibe_end_ns && mono_ns() >= s.vibe_end_ns) {
+        if (s.vibe_end_ns && now >= s.vibe_end_ns) {
             OrbisPadVibeParam vp = {0, 0};
             scePadSetVibration(s.handle, &vp);
             s.vibe_end_ns = 0;
@@ -362,6 +370,7 @@ static void scan_pads_locked(bool emit_events) {
         nb[SDL_GAMEPAD_BUTTON_EAST]           = (b & ORBIS_PAD_BUTTON_CIRCLE) != 0;
         nb[SDL_GAMEPAD_BUTTON_WEST]           = (b & ORBIS_PAD_BUTTON_SQUARE) != 0;
         nb[SDL_GAMEPAD_BUTTON_NORTH]          = (b & ORBIS_PAD_BUTTON_TRIANGLE) != 0;
+        /* Map Touchpad click cleanly to BACK (Switch Minus) only — no duplicate TOUCHPAD event. */
         nb[SDL_GAMEPAD_BUTTON_BACK]           = (b & ORBIS_PAD_BUTTON_TOUCH_PAD) != 0;
         nb[SDL_GAMEPAD_BUTTON_START]          = (b & ORBIS_PAD_BUTTON_OPTIONS) != 0;
         nb[SDL_GAMEPAD_BUTTON_LEFT_STICK]     = (b & ORBIS_PAD_BUTTON_L3) != 0;
@@ -372,7 +381,6 @@ static void scan_pads_locked(bool emit_events) {
         nb[SDL_GAMEPAD_BUTTON_DPAD_DOWN]      = (b & ORBIS_PAD_BUTTON_DOWN) != 0;
         nb[SDL_GAMEPAD_BUTTON_DPAD_LEFT]      = (b & ORBIS_PAD_BUTTON_LEFT) != 0;
         nb[SDL_GAMEPAD_BUTTON_DPAD_RIGHT]     = (b & ORBIS_PAD_BUTTON_RIGHT) != 0;
-        nb[SDL_GAMEPAD_BUTTON_TOUCHPAD]       = (b & ORBIS_PAD_BUTTON_TOUCH_PAD) != 0;
 
         for (int k = 0; k < SDL_GAMEPAD_BUTTON_COUNT; k++) {
             if (nb[k] != s.buttons[k]) {
@@ -503,8 +511,8 @@ bool SDL_PushEvent(SDL_Event *ev) {
 static void poll_pads_throttled(void) {
     uint64_t now = mono_ns();
     uint64_t last = g_last_pad_scan_ns.load(std::memory_order_relaxed);
-    if (now - last >= 4000000ull &&
-        g_last_pad_scan_ns.compare_exchange_strong(last, now, std::memory_order_relaxed)) { /* 250 Hz */
+    if (now - last >= 8000000ull &&
+        g_last_pad_scan_ns.compare_exchange_strong(last, now, std::memory_order_relaxed)) { /* 125 Hz */
         std::lock_guard<std::mutex> lk(g_pad_mu);
         scan_pads_locked(true);
     }
@@ -525,7 +533,7 @@ bool SDL_WaitEventTimeout(SDL_Event *ev, Sint32 timeoutMS) {
         if (SDL_PollEvent(ev)) return true;
         uint64_t now = mono_ns();
         if (timeoutMS <= 0 || now >= deadline) return false;
-        uint64_t slice = std::min<uint64_t>(deadline - now, 4000000ull);
+        uint64_t slice = std::min<uint64_t>(deadline - now, 8000000ull);
         struct timespec ts = {(time_t)(slice / 1000000000ull), (long)(slice % 1000000000ull)};
         nanosleep(&ts, nullptr);
     }
@@ -648,24 +656,49 @@ void SDL_DestroySurface(SDL_Surface *surface) {
 } // extern "C"
 
 /* ------------------------------------------------------------------------- */
-/* Audio (sceAudioOut 48 kHz stereo S16, ring buffer + dedicated thread)     */
+/* Audio (sceAudioOut 48 kHz stereo S16, lock-free power-of-2 SPSC ring)     */
 /* ------------------------------------------------------------------------- */
 
 static constexpr int kAudioRate = 48000;
 static constexpr int kAudioGrain = 256;
-static constexpr int kAudioRingSamples = kAudioRate * 2 / 4; /* ~250 ms stereo S16 */
+/* 32768 int16 samples = 16384 stereo frames (~341 ms), power-of-2 for zero-div wrap. */
+static constexpr uint32_t kAudioRingCap = 32768u;
+static constexpr uint32_t kAudioRingMask = kAudioRingCap - 1u;
 
 struct SDL_AudioStream {
     SDL_AudioSpec src_spec = {SDL_AUDIO_S16, 2, kAudioRate};
-    std::mutex mu;
-    std::deque<int16_t> ring;
+    alignas(64) std::atomic<uint32_t> wr{0};
+    alignas(64) std::atomic<uint32_t> rd{0};
+    alignas(64) int16_t ring[kAudioRingCap];
     std::atomic<float> gain{1.0f};
     std::atomic<bool> paused{true};
+    std::atomic<bool> clear_req{false};
     std::atomic<bool> quit{false};
     pthread_t th = {};
     bool th_started = false;
     int32_t port = -1;
 };
+
+static inline uint32_t ring_avail(const SDL_AudioStream *st) {
+    uint32_t w = st->wr.load(std::memory_order_acquire);
+    uint32_t r = st->rd.load(std::memory_order_relaxed);
+    return w - r;
+}
+
+static inline void ring_push_bulk(SDL_AudioStream *st, const int16_t *src, uint32_t count) {
+    uint32_t w = st->wr.load(std::memory_order_relaxed);
+    uint32_t r = st->rd.load(std::memory_order_acquire);
+    uint32_t free_sp = kAudioRingCap - (w - r);
+    if (count > free_sp) count = free_sp & ~1u;
+    if (!count) return;
+    uint32_t pos = w & kAudioRingMask;
+    uint32_t first = std::min<uint32_t>(count, kAudioRingCap - pos);
+    memcpy(&st->ring[pos], src, first * sizeof(int16_t));
+    if (count > first) {
+        memcpy(&st->ring[0], src + first, (count - first) * sizeof(int16_t));
+    }
+    st->wr.store(w + count, std::memory_order_release);
+}
 
 static std::mutex g_audio_port_mu;
 static int32_t g_shared_audio_port = -1;
@@ -691,22 +724,43 @@ static int32_t ensure_audio_port(void) {
 
 static void *audio_worker(void *arg) {
     auto *st = (SDL_AudioStream *)arg;
-    scePthreadSetprio(scePthreadSelf(), 400);
+    scePthreadSetprio(scePthreadSelf(), 350);
     int16_t buf[kAudioGrain * 2];
     while (!st->quit.load(std::memory_order_acquire)) {
-        memset(buf, 0, sizeof buf);
+        uint32_t want = (uint32_t)(kAudioGrain * 2);
+        uint32_t got = 0;
+        if (st->clear_req.exchange(false, std::memory_order_acq_rel)) {
+            uint32_t w = st->wr.load(std::memory_order_acquire);
+            st->rd.store(w, std::memory_order_release);
+        }
         if (!st->paused.load(std::memory_order_acquire)) {
-            float g = st->gain.load(std::memory_order_relaxed);
-            std::lock_guard<std::mutex> lk(st->mu);
-            size_t avail = st->ring.size();
-            size_t take = std::min<size_t>(avail, kAudioGrain * 2);
-            for (size_t i = 0; i < take; i++) {
-                float v = (float)st->ring.front() * g;
-                st->ring.pop_front();
-                if (v > 32767.0f) v = 32767.0f;
-                if (v < -32768.0f) v = -32768.0f;
-                buf[i] = (int16_t)v;
+            uint32_t r = st->rd.load(std::memory_order_relaxed);
+            uint32_t w = st->wr.load(std::memory_order_acquire);
+            uint32_t avail = w - r;
+            got = std::min<uint32_t>(avail, want) & ~1u;
+            if (got) {
+                uint32_t pos = r & kAudioRingMask;
+                uint32_t first = std::min<uint32_t>(got, kAudioRingCap - pos);
+                memcpy(buf, &st->ring[pos], first * sizeof(int16_t));
+                if (got > first) {
+                    memcpy(buf + first, &st->ring[0], (got - first) * sizeof(int16_t));
+                }
+                st->rd.store(r + got, std::memory_order_release);
+
+                float g = st->gain.load(std::memory_order_relaxed);
+                if (g != 1.0f) {
+                    int32_t gq = (int32_t)(g * 32768.0f);
+                    for (uint32_t i = 0; i < got; i++) {
+                        int32_t v = ((int32_t)buf[i] * gq) >> 15;
+                        if (v > 32767) v = 32767;
+                        else if (v < -32768) v = -32768;
+                        buf[i] = (int16_t)v;
+                    }
+                }
             }
+        }
+        if (got < want) {
+            memset(buf + got, 0, (want - got) * sizeof(int16_t));
         }
         if (st->port >= 0) {
             sceAudioOutOutput(st->port, buf);
@@ -756,11 +810,28 @@ float SDL_GetAudioStreamGain(SDL_AudioStream *st) {
 
 bool SDL_PutAudioStreamData(SDL_AudioStream *st, const void *buf, int len) {
     if (!st || !buf || len <= 0) return false;
-    std::lock_guard<std::mutex> lk(st->mu);
-    if (st->ring.size() > (size_t)(kAudioRingSamples * 2)) return true;
 
     int ch = st->src_spec.channels > 0 ? st->src_spec.channels : 2;
     int freq = st->src_spec.freq > 0 ? st->src_spec.freq : kAudioRate;
+
+    /* Fast path: 48 kHz stereo S16 (99% of game audio) -> direct bulk memcpy! */
+    if (st->src_spec.format != SDL_AUDIO_F32 && ch == 2 && freq == kAudioRate) {
+        uint32_t samples = (uint32_t)(len / (int)sizeof(int16_t)) & ~1u;
+        ring_push_bulk(st, (const int16_t *)buf, samples);
+        return true;
+    }
+
+    int16_t tmp[1024];
+    uint32_t ntmp = 0;
+    auto flush_tmp = [&]() {
+        if (ntmp) { ring_push_bulk(st, tmp, ntmp); ntmp = 0; }
+    };
+    auto emit_pair = [&](int16_t l, int16_t r) {
+        tmp[ntmp++] = l;
+        tmp[ntmp++] = r;
+        if (ntmp >= 1024) flush_tmp();
+    };
+
     if (st->src_spec.format == SDL_AUDIO_F32) {
         const float *f = (const float *)buf;
         int frames = len / (int)(sizeof(float) * ch);
@@ -770,20 +841,20 @@ bool SDL_PutAudioStreamData(SDL_AudioStream *st, const void *buf, int len) {
                 float r = (ch >= 2) ? f[i * ch + 1] : l;
                 int16_t sl = (int16_t)std::max(-32768.0f, std::min(32767.0f, l * 32767.0f));
                 int16_t sr = (int16_t)std::max(-32768.0f, std::min(32767.0f, r * 32767.0f));
-                st->ring.push_back(sl);
-                st->ring.push_back(sr);
+                emit_pair(sl, sr);
             }
         } else {
             int out_frames = (int)((int64_t)frames * kAudioRate / freq);
+            float step = (float)freq / (float)kAudioRate;
             for (int o = 0; o < out_frames; o++) {
-                float pos = (float)o * (float)freq / (float)kAudioRate;
+                float pos = (float)o * step;
                 int i0 = (int)pos;
                 int i1 = std::min(i0 + 1, frames - 1);
                 float t = pos - (float)i0;
                 float l = f[i0 * ch] * (1.0f - t) + f[i1 * ch] * t;
                 float r = (ch >= 2) ? (f[i0 * ch + 1] * (1.0f - t) + f[i1 * ch + 1] * t) : l;
-                st->ring.push_back((int16_t)std::max(-32768.0f, std::min(32767.0f, l * 32767.0f)));
-                st->ring.push_back((int16_t)std::max(-32768.0f, std::min(32767.0f, r * 32767.0f)));
+                emit_pair((int16_t)std::max(-32768.0f, std::min(32767.0f, l * 32767.0f)),
+                          (int16_t)std::max(-32768.0f, std::min(32767.0f, r * 32767.0f)));
             }
         }
     } else {
@@ -793,36 +864,35 @@ bool SDL_PutAudioStreamData(SDL_AudioStream *st, const void *buf, int len) {
             for (int i = 0; i < frames; i++) {
                 int16_t l = s[i * ch];
                 int16_t r = (ch >= 2) ? s[i * ch + 1] : l;
-                st->ring.push_back(l);
-                st->ring.push_back(r);
+                emit_pair(l, r);
             }
         } else {
             int out_frames = (int)((int64_t)frames * kAudioRate / freq);
+            float step = (float)freq / (float)kAudioRate;
             for (int o = 0; o < out_frames; o++) {
-                float pos = (float)o * (float)freq / (float)kAudioRate;
+                float pos = (float)o * step;
                 int i0 = (int)pos;
                 int i1 = std::min(i0 + 1, frames - 1);
                 float t = pos - (float)i0;
                 float l = (float)s[i0 * ch] * (1.0f - t) + (float)s[i1 * ch] * t;
                 float r = (ch >= 2) ? ((float)s[i0 * ch + 1] * (1.0f - t) + (float)s[i1 * ch + 1] * t) : l;
-                st->ring.push_back((int16_t)std::max(-32768.0f, std::min(32767.0f, l)));
-                st->ring.push_back((int16_t)std::max(-32768.0f, std::min(32767.0f, r)));
+                emit_pair((int16_t)std::max(-32768.0f, std::min(32767.0f, l)),
+                          (int16_t)std::max(-32768.0f, std::min(32767.0f, r)));
             }
         }
     }
+    flush_tmp();
     return true;
 }
 
 int SDL_GetAudioStreamQueued(SDL_AudioStream *st) {
     if (!st) return 0;
-    std::lock_guard<std::mutex> lk(st->mu);
-    return (int)(st->ring.size() * sizeof(int16_t));
+    return (int)(ring_avail(st) * sizeof(int16_t));
 }
 
 bool SDL_ClearAudioStream(SDL_AudioStream *st) {
     if (!st) return false;
-    std::lock_guard<std::mutex> lk(st->mu);
-    st->ring.clear();
+    st->clear_req.store(true, std::memory_order_release);
     return true;
 }
 

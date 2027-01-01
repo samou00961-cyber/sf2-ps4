@@ -3,6 +3,7 @@
 import argparse
 import ftplib
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -17,17 +18,18 @@ def ftp_mkdirs(ftp: ftplib.FTP, remote_dir: str) -> None:
         except ftplib.error_perm:
             pass
 
-def ftp_upload_file(ftp: ftplib.FTP, local_path: Path, remote_path: str) -> None:
+def ftp_upload_file(ftp: ftplib.FTP, local_path: Path, remote_path: str, force: bool = False) -> None:
     remote_dir = remote_path.rsplit("/", 1)[0]
     ftp_mkdirs(ftp, remote_dir)
     size = local_path.stat().st_size
-    try:
-        rsize = ftp.size(remote_path)
-        if rsize == size:
-            print(f"SKIP (same size {size:,} B): {remote_path}")
-            return
-    except Exception:
-        pass
+    if not force:
+        try:
+            rsize = ftp.size(remote_path)
+            if rsize == size:
+                print(f"SKIP (same size {size:,} B): {remote_path}")
+                return
+        except Exception:
+            pass
     sent = 0
     last_pct = -1
 
@@ -56,8 +58,10 @@ def main() -> int:
     ap.add_argument("--pkg", default=str(repo_root / "out" / "IV0000-SFTW00001_00-SF2RECOMPS400000.pkg"))
     ap.add_argument("--ini", default=str(repo_root / "ps4" / "sf2recomp_ps4.ini"))
     ap.add_argument("--ps4-icons", default=str(repo_root / "ps4" / "SwitchControls_ps4.bc3"))
+    ap.add_argument("--boot-splash", default=str(repo_root / "out" / "boot_splash.bin"))
     ap.add_argument("--extracted", default=str(repo_root / "game" / "extracted" / "update"))
     ap.add_argument("--skip-romfs", action="store_true")
+    ap.add_argument("--force", action="store_true", help="Overwrite remote files even when byte size matches")
     args = ap.parse_args()
 
     ext = Path(args.extracted)
@@ -65,23 +69,45 @@ def main() -> int:
         print(f"ERROR: extracted dir not found: {ext}", file=sys.stderr)
         return 1
 
-    uploads: list[tuple[Path, str]] = [
-        (Path(args.pkg), f"/data/pkg/{Path(args.pkg).name}"),
-        (Path(args.ini), "/data/sf2/sf2recomp.ini"),
+    boot_splash = Path(args.boot_splash)
+    if not boot_splash.is_file():
+        gen_script = repo_root / "tools" / "gen_boot_splash.py"
+        if gen_script.is_file() and ((ext / "romfs.img").is_file() or (ext / "romfs" / "Data").is_dir()):
+            try:
+                res = subprocess.run(
+                    [sys.executable, str(gen_script), "--extracted", str(ext), "--ini", str(args.ini), "--out", str(boot_splash)],
+                    capture_output=True, text=True, check=False,
+                )
+                if res.returncode == 0:
+                    print(res.stdout.strip())
+                else:
+                    print("NOTE: Optional SF2 boot splash pack skipped (install UnityPy + Pillow for official SF2 splash art; built-in loading bar will be used).")
+            except Exception:
+                pass
+
+    uploads: list[tuple[Path, str, bool]] = [
+        (Path(args.pkg), f"/data/pkg/{Path(args.pkg).name}", True),
+        (Path(args.ini), "/data/sf2/sf2recomp.ini", True),
     ]
+    if boot_splash.is_file():
+        uploads.append((boot_splash, "/data/sf2/boot_splash/splash.bin", True))
     ps4_icons = Path(args.ps4_icons)
     if ps4_icons.is_file():
-        uploads.append((ps4_icons, "/data/sf2/ps4_icons/SwitchControls_ps4.bc3"))
+        uploads.append((ps4_icons, "/data/sf2/ps4_icons/SwitchControls_ps4.bc3", True))
+    for extra_bc3 in ("SwitchControllers_ps4.bc3", "switch_joycons_icon_ps4.bc3"):
+        ep = ps4_icons.parent / extra_bc3
+        if ep.is_file():
+            uploads.append((ep, f"/data/sf2/ps4_icons/{extra_bc3}", True))
     for fn in ("game-info.json", "control.nacp", "icon.png"):
         p = ext / fn
         if p.is_file():
-            uploads.append((p, f"/data/sf2/extracted/{fn}"))
+            uploads.append((p, f"/data/sf2/extracted/{fn}", args.force))
     for fn in ("main", "main.npdm", "rtld", "sdk", "subsdk0"):
         p = ext / "exefs" / fn
         if p.is_file():
-            uploads.append((p, f"/data/sf2/extracted/exefs/{fn}"))
+            uploads.append((p, f"/data/sf2/extracted/exefs/{fn}", args.force))
     if not args.skip_romfs:
-        uploads.append((ext / "romfs.img", "/data/sf2/extracted/romfs.img"))
+        uploads.append((ext / "romfs.img", "/data/sf2/extracted/romfs.img", args.force))
 
     ftp = ftplib.FTP()
     ftp.connect(args.host, args.port, timeout=30)
@@ -90,8 +116,9 @@ def main() -> int:
     ftp_mkdirs(ftp, "/data/sf2/save")
     ftp_mkdirs(ftp, "/data/sf2/logs")
     ftp_mkdirs(ftp, "/data/sf2/cache")
-    for lp, rp in uploads:
-        ftp_upload_file(ftp, lp, rp)
+    ftp_mkdirs(ftp, "/data/sf2/cache/mesa")
+    for lp, rp, force in uploads:
+        ftp_upload_file(ftp, lp, rp, force=force)
     ftp.quit()
     print("DEPLOY_COMPLETE")
     return 0
